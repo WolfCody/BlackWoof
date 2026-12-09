@@ -1,5 +1,9 @@
 //! Symphonia-based decoder. It takes ownership of the open file (so the descriptor is
-//! closed when the decoder is dropped, whatever the path) and produces interleaved i16 PCM.
+//! closed when the decoder is dropped, whatever the path) and produces interleaved f32 PCM.
+//!
+//! Why f32: a 32-bit float holds every 16-bit and 24-bit sample exactly (24-bit mantissa), so
+//! a lossless file (FLAC, WAV) reaches the output with all of its bits. The conversion is a
+//! division by a power of two, which is exact. Nothing here dithers, resamples or scales.
 //!
 //! Failures are `Result` values. Damaged packets are skipped; only
 //! `MAX_CONSECUTIVE_ERRORS` bad packets in a row end the track with `Corrupt`.
@@ -22,7 +26,8 @@ use crate::error::{Error, ErrorKind};
 /// About 6 seconds of MP3 frames; enough to cross a damaged region, finite on garbage.
 const MAX_CONSECUTIVE_ERRORS: u32 = 256;
 const MIN_RATE: u32 = 8_000;
-const MAX_RATE: u32 = 192_000;
+/// 384 kHz covers every hi-res FLAC in the wild (88.2/96/176.4/192 and the rare 352.8/384).
+pub const MAX_RATE: u32 = 384_000;
 /// Stage 2 supports mono and stereo; anything else is reported as `Unsupported`.
 const MAX_CHANNELS: u32 = 2;
 
@@ -46,10 +51,14 @@ pub struct Decoder {
     track_id: u32,
     info: StreamInfo,
     /// Last decoded packet (interleaved).
-    scratch: Vec<i16>,
+    scratch: Vec<f32>,
     /// `scratch` holds a packet nobody has taken yet (the one decoded by `open`).
     scratch_ready: bool,
     ended: bool,
+    /// The decoder was asked to check the stream against the checksum stored in the file.
+    verify: bool,
+    /// Result of that check, asked for once the stream is over.
+    verdict: Option<bool>,
 }
 
 impl Decoder {
@@ -57,6 +66,13 @@ impl Decoder {
     /// the real stream format is known before the audio output is opened.
     /// `file` is dropped (descriptor closed) on every error path.
     pub fn open(file: File) -> Result<Decoder, Error> {
+        Decoder::open_with(file, false)
+    }
+
+    /// Like `open`. With `verify` the decoder also checks the whole stream against the checksum
+    /// stored in the file (FLAC: the MD5 of the audio), see `checksum_failed`. Costs a little
+    /// CPU; files that carry no checksum are simply not checked.
+    pub fn open_with(file: File, verify: bool) -> Result<Decoder, Error> {
         let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
         // Cover art is never wanted. The metadata log lives as long as the format reader, so
         // without a limit a picture would stay in memory for the whole track. A limit of one
@@ -81,8 +97,10 @@ impl Decoder {
                 .as_ref()
                 .and_then(CodecParameters::audio)
                 .ok_or(Error::new(ErrorKind::NoAudio))?;
+            let mut options = AudioDecoderOptions::default();
+            options.verify = verify;
             let decoder = get_codecs()
-                .make_audio_decoder(params, &AudioDecoderOptions::default())
+                .make_audio_decoder(params, &options)
                 .map_err(|e| match e {
                     SymError::Unsupported(_) => Error::new(ErrorKind::Unsupported),
                     _ => Error::new(ErrorKind::Corrupt),
@@ -98,6 +116,8 @@ impl Decoder {
             scratch: Vec::new(),
             scratch_ready: false,
             ended: false,
+            verify,
+            verdict: None,
         };
         match dec.step()? {
             Step::Samples => {
@@ -113,12 +133,26 @@ impl Decoder {
         self.info
     }
 
+    /// True only when verification was requested, the stream was read to its end, the file
+    /// carries a checksum and the decoded audio does not match it. Cannot be true for a track
+    /// that was stopped half way, for a file without a checksum or for a codec that has none.
+    pub fn checksum_failed(&mut self) -> bool {
+        if !self.verify || !self.ended {
+            return false;
+        }
+        if self.verdict.is_none() {
+            // `Some(Some(ok))`: the decoder gave a verdict; `Some(None)`: it could not.
+            self.verdict = Some(self.decoder.finalize().verify_ok.unwrap_or(true));
+        }
+        self.verdict == Some(false)
+    }
+
     /// Appends about `target_frames` frames of interleaved samples to `out`.
     ///
     /// `Ok(true)`: more data may follow. `Ok(false)`: end of stream (`out` may still have
     /// received samples in this call). `Err`: fatal error (`out` keeps what was decoded
     /// before it, and the caller should play that first).
-    pub fn read(&mut self, out: &mut Vec<i16>, target_frames: usize) -> Result<bool, Error> {
+    pub fn read(&mut self, out: &mut Vec<f32>, target_frames: usize) -> Result<bool, Error> {
         let target = target_frames.saturating_mul(self.info.channels as usize);
         let start = out.len();
         if self.scratch_ready {
@@ -239,10 +273,13 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{lock_fd, open_temp, wav_bytes, wav_sample};
+    use crate::testutil::{
+        flac_md5, flac_verbatim_bytes, flac_verbatim_with_md5, lock_fd, open_temp, pcm_value,
+        wav24_bytes, wav_bytes, wav_sample,
+    };
 
     /// Reads a decoder to the end. Fails the test if it never terminates.
-    fn drain(dec: &mut Decoder) -> (Vec<i16>, Option<Error>) {
+    fn drain(dec: &mut Decoder) -> (Vec<f32>, Option<Error>) {
         let mut all = Vec::new();
         let mut buf = Vec::new();
         for _ in 0..100_000 {
@@ -258,10 +295,20 @@ mod tests {
         panic!("decoder did not terminate");
     }
 
-    fn check_ramp(samples: &[i16], channels: usize) {
+    /// 16-bit ramp: every sample must come back exactly, not "within one step".
+    fn check_ramp(samples: &[f32], channels: usize) {
         for (i, s) in samples.iter().enumerate() {
-            let want = wav_sample((i / channels) as u32, (i % channels) as u16);
-            assert!((*s as i32 - want as i32).abs() <= 1, "sample {i}: got {s}, want {want}");
+            let want = f32::from(wav_sample((i / channels) as u32, (i % channels) as u16)) / 32_768.0;
+            assert_eq!(*s, want, "sample {i}");
+        }
+    }
+
+    /// Every sample equals the known integer divided by 2^(bits-1), with no rounding at all.
+    fn check_exact(samples: &[f32], bits: u32, channels: usize) {
+        let scale = f64::from(1u32 << (bits - 1));
+        for (i, s) in samples.iter().enumerate() {
+            let want = pcm_value(bits, (i / channels) as u32, (i % channels) as u16);
+            assert_eq!(f64::from(*s) * scale, f64::from(want), "sample {i}: not bit-exact");
         }
     }
 
@@ -285,6 +332,127 @@ mod tests {
         assert!(err.is_none(), "unexpected error {err:?}");
         assert_eq!(samples.len(), 5_000);
         check_ramp(&samples, 1);
+    }
+
+    #[test]
+    fn wav_24_bit_keeps_every_bit() {
+        let _g = lock_fd();
+        let mut dec = Decoder::open(open_temp(&wav24_bytes(96_000, 2, 10_000))).expect("open");
+        assert_eq!(dec.info(), StreamInfo { sample_rate: 96_000, channels: 2 });
+        let (samples, err) = drain(&mut dec);
+        assert!(err.is_none(), "unexpected error {err:?}");
+        assert_eq!(samples.len(), 10_000 * 2);
+        check_exact(&samples, 24, 2);
+    }
+
+    #[test]
+    fn flac_24_bit_keeps_every_bit() {
+        // 10_000 frames = two full 4096-frame blocks and a short last one.
+        let _g = lock_fd();
+        let mut dec =
+            Decoder::open(open_temp(&flac_verbatim_bytes(96_000, 2, 24, 10_000))).expect("open");
+        assert_eq!(dec.info(), StreamInfo { sample_rate: 96_000, channels: 2 });
+        let (samples, err) = drain(&mut dec);
+        assert!(err.is_none(), "unexpected error {err:?}");
+        assert_eq!(samples.len(), 10_000 * 2);
+        check_exact(&samples, 24, 2);
+    }
+
+    #[test]
+    fn flac_16_bit_keeps_every_bit() {
+        let _g = lock_fd();
+        let mut dec =
+            Decoder::open(open_temp(&flac_verbatim_bytes(44_100, 2, 16, 10_000))).expect("open");
+        assert_eq!(dec.info(), StreamInfo { sample_rate: 44_100, channels: 2 });
+        let (samples, err) = drain(&mut dec);
+        assert!(err.is_none(), "unexpected error {err:?}");
+        assert_eq!(samples.len(), 10_000 * 2);
+        check_exact(&samples, 16, 2);
+    }
+
+    #[test]
+    fn flac_192_khz_mono_is_accepted() {
+        let _g = lock_fd();
+        let mut dec =
+            Decoder::open(open_temp(&flac_verbatim_bytes(192_000, 1, 24, 5_000))).expect("open");
+        assert_eq!(dec.info(), StreamInfo { sample_rate: 192_000, channels: 1 });
+        let (samples, err) = drain(&mut dec);
+        assert!(err.is_none(), "unexpected error {err:?}");
+        check_exact(&samples, 24, 1);
+    }
+
+    #[test]
+    fn the_rate_limit_is_384_khz() {
+        let _g = lock_fd();
+        let dec = Decoder::open(open_temp(&wav_bytes(384_000, 2, 2_000))).expect("384 kHz opens");
+        assert_eq!(dec.info().sample_rate, 384_000);
+        drop(dec);
+        let rejected = Decoder::open(open_temp(&wav_bytes(400_000, 2, 2_000)));
+        assert!(rejected.is_err(), "400 kHz must be refused");
+    }
+
+    #[test]
+    fn the_checksum_of_a_good_flac_passes() {
+        let _g = lock_fd();
+        let md5 = flac_md5(2, 24, 10_000);
+        let bytes = flac_verbatim_with_md5(96_000, 2, 24, 10_000, md5);
+        let mut dec = Decoder::open_with(open_temp(&bytes), true).expect("open");
+        assert!(!dec.checksum_failed(), "not at the end yet");
+        let (_, err) = drain(&mut dec);
+        assert!(err.is_none());
+        assert!(!dec.checksum_failed());
+    }
+
+    #[test]
+    fn a_wrong_checksum_is_reported_only_after_the_whole_stream() {
+        let _g = lock_fd();
+        let mut md5 = flac_md5(2, 24, 10_000);
+        md5[3] ^= 0x40;
+        let bytes = flac_verbatim_with_md5(96_000, 2, 24, 10_000, md5);
+        let mut dec = Decoder::open_with(open_temp(&bytes), true).expect("open");
+        let mut buf = Vec::new();
+        assert_eq!(dec.read(&mut buf, 4_096), Ok(true));
+        assert!(!dec.checksum_failed(), "a track that is not over has no verdict");
+        let (_, err) = drain(&mut dec);
+        assert!(err.is_none(), "the audio itself still plays");
+        assert!(dec.checksum_failed());
+        assert!(dec.checksum_failed(), "asking again gives the same answer");
+    }
+
+    #[test]
+    fn nothing_is_checked_unless_asked_or_when_the_file_has_no_checksum() {
+        let _g = lock_fd();
+        let mut wrong = flac_md5(2, 16, 5_000);
+        wrong[0] ^= 1;
+        let with_wrong = flac_verbatim_with_md5(44_100, 2, 16, 5_000, wrong);
+        let mut dec = Decoder::open_with(open_temp(&with_wrong), false).expect("open");
+        drain(&mut dec);
+        assert!(!dec.checksum_failed(), "verification was not requested");
+
+        let without = flac_verbatim_bytes(44_100, 2, 16, 5_000); // checksum field all zeros
+        let mut dec = Decoder::open_with(open_temp(&without), true).expect("open");
+        drain(&mut dec);
+        assert!(!dec.checksum_failed(), "an absent checksum cannot fail");
+
+        let mut dec = Decoder::open_with(open_temp(&wav_bytes(44_100, 2, 5_000)), true).expect("open");
+        drain(&mut dec);
+        assert!(!dec.checksum_failed(), "WAV has no checksum");
+    }
+
+    #[test]
+    fn skipping_frames_lands_on_the_exact_sample() {
+        let _g = lock_fd();
+        let mut dec =
+            Decoder::open(open_temp(&flac_verbatim_bytes(96_000, 2, 24, 10_000))).expect("open");
+        dec.skip_frames(5_000).expect("skip");
+        let (samples, err) = drain(&mut dec);
+        assert!(err.is_none());
+        assert_eq!(samples.len(), 5_000 * 2);
+        let scale = f64::from(1u32 << 23);
+        for (i, s) in samples.iter().enumerate() {
+            let want = pcm_value(24, 5_000 + (i / 2) as u32, (i % 2) as u16);
+            assert_eq!(f64::from(*s) * scale, f64::from(want), "sample {i}");
+        }
     }
 
     #[test]
@@ -336,8 +504,15 @@ mod tests {
         assert!(!paths.is_empty(), "no fixtures in {dir:?}");
         for path in paths {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
-            let (rate, channels) =
-                if name.starts_with("mono22k") { (22_050u32, 1u32) } else { (44_100u32, 2u32) };
+            let (rate, channels) = if name.starts_with("mono22k") {
+                (22_050u32, 1u32)
+            } else if name.starts_with("hires96k") {
+                (96_000, 2)
+            } else if name.starts_with("hires192k") {
+                (192_000, 2)
+            } else {
+                (44_100, 2)
+            };
             let file = File::open(&path).expect("open fixture");
             let mut dec = match Decoder::open(file) {
                 Ok(d) => d,
@@ -354,5 +529,42 @@ mod tests {
                 "{name}: {frames} frames, expected about {want}"
             );
         }
+    }
+
+    /// Runs only when `BW_FLAC_REF` points at a directory of `x.flac` files, each with `x.s32le`
+    /// next to it: the same audio decoded by an independent decoder (CI: ffmpeg's) as raw
+    /// little-endian 32-bit integers. Real encoder output (prediction, Rice coding, stereo
+    /// decorrelation) must come out bit for bit the same.
+    #[test]
+    fn flac_matches_an_independent_decoder_when_available() {
+        let dir = match std::env::var_os("BW_FLAC_REF") {
+            Some(d) => std::path::PathBuf::from(d),
+            None => return,
+        };
+        let _g = lock_fd();
+        let mut checked = 0;
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .expect("reference directory")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "flac"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+            let reference = std::fs::read(path.with_extension("s32le")).expect("reference file");
+            let mut dec = Decoder::open(File::open(&path).expect("open")).expect("decoder");
+            let (samples, err) = drain(&mut dec);
+            assert!(err.is_none(), "{name}: decode error {err:?}");
+            assert_eq!(samples.len() * 4, reference.len(), "{name}: length differs");
+            for (i, (s, r)) in samples.iter().zip(reference.chunks_exact(4)).enumerate() {
+                let want = i32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+                // Exact: a power-of-two scaling of a value that fits in the mantissa.
+                let got = f64::from(*s) * 2_147_483_648.0;
+                assert_eq!(got, f64::from(want), "{name}: sample {i} differs");
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no .flac files in {dir:?}");
     }
 }

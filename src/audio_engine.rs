@@ -3,18 +3,23 @@
 //! No logging and no counters. Control is two flags behind one mutex; while paused the
 //! thread sleeps on a condvar, so a paused or idle engine costs no CPU.
 //!
+//! Signal path, in this order and nothing else: decoder (interleaved f32, every bit of the
+//! source) -> equalizer (untouched when off or flat) -> volume factor (ducking; untouched at
+//! 1.0) -> audio output. No resampling, no dither, no limiter.
+//!
 //! Descriptor ownership: `Engine::play` takes the `File` by value. From that moment the
 //! playback thread (or, if the thread cannot start, the failed `spawn`) owns it, and it is
 //! closed exactly once, before the final state becomes visible to anyone.
 
 use std::fs::File;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::decoder::{Decoder, StreamInfo};
+use crate::equalizer::{EqControl, Equalizer};
 use crate::error::{Error, ErrorKind};
 
 /// Frames decoded and written per round. Larger means fewer wake-ups; to be tuned by
@@ -32,17 +37,43 @@ pub trait Sink {
     fn open(&mut self, info: StreamInfo) -> Result<(), Error>;
     fn start(&mut self) -> Result<(), Error>;
     fn pause(&mut self) -> Result<(), Error>;
-    /// Blocking write of interleaved samples. Returns the number of FRAMES accepted,
-    /// which may be fewer than offered.
-    fn write(&mut self, samples: &[i16]) -> Result<usize, Error>;
+    /// Blocking write of interleaved samples (32-bit float, nominal range -1.0..=1.0).
+    /// Returns the number of FRAMES accepted, which may be fewer than offered.
+    fn write(&mut self, samples: &[f32]) -> Result<usize, Error>;
+    /// Frames (of the input stream) already written to this sink that have not been played yet.
+    /// Only a sink that reads ahead (a ring buffer) needs to say; the position shown and saved
+    /// is the written position minus this.
+    fn queued_frames(&self) -> u64 {
+        0
+    }
     /// Lets buffered audio play out, then stops. Gives up early if `should_abort()` is true.
     fn drain(&mut self, should_abort: &dyn Fn() -> bool);
     /// Stops at once and releases the output. Safe to call repeatedly.
     fn close(&mut self);
 }
 
-/// Creates the sink. Called on the playback thread, once per track.
-pub type SinkFactory = Arc<dyn Fn() -> Box<dyn Sink> + Send + Sync>;
+/// 32-bit float to 16-bit integer: nearest step, clamped. Exact for samples that came from
+/// 16-bit audio (`n / 32768 * 32768` is `n`). Used only by an output that cannot take float.
+pub fn f32_to_i16(sample: f32) -> i16 {
+    (sample * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16
+}
+
+/// Which output path a track uses. Chosen on the Sound screen; read when a track starts.
+/// * `Gaming`: the simple path. Symphonia -> AAudio in shared mode, 32-bit float. The cheapest
+///   on battery and CPU, made for music in the background of a game. The default.
+/// * `Professional`: MAX FLAC 100 / ULTRA HD (see `ultra`). The highest fidelity the device
+///   allows: exclusive integer output, the device's own sample rate (our own resampler only if
+///   it is locked), a read-ahead ring, and the file's checksum is verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SoundMode {
+    Gaming = 0,
+    Professional = 1,
+}
+
+/// Creates the sink for a track in the given mode. Called on the playback thread, once per
+/// track.
+pub type SinkFactory = Arc<dyn Fn(SoundMode) -> Box<dyn Sink> + Send + Sync>;
 
 /// Told about every state change after `Opening` (Playing, Paused and the final states).
 /// Runs on the playback thread, after the state is visible and with no lock held. It must be
@@ -92,9 +123,15 @@ struct Shared {
     silenced: AtomicBool,
     /// Volume factor as f32 bits (shared by all tracks of the engine; 1.0 = unchanged).
     gain: Arc<AtomicU32>,
+    /// Equalizer settings (shared by all tracks of the engine).
+    eq: Arc<EqControl>,
     /// Frames handed to the audio output so far, and the stream's sample rate.
     frames: AtomicU64,
     rate: AtomicU32,
+    /// Of those frames, how many the output has not played yet (it reads ahead).
+    queued: AtomicU64,
+    /// Output path of this track, fixed when it started.
+    mode: SoundMode,
     /// Where in the track this playback started (restoring a saved position).
     base_ms: u64,
 }
@@ -104,7 +141,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    fn new(observer: Option<Observer>, gain: Arc<AtomicU32>, base_ms: u64) -> Shared {
+    fn new(
+        observer: Option<Observer>,
+        gain: Arc<AtomicU32>,
+        eq: Arc<EqControl>,
+        mode: SoundMode,
+        base_ms: u64,
+    ) -> Shared {
         Shared {
             ctl: Mutex::new(Control {
                 pause: false,
@@ -116,8 +159,11 @@ impl Shared {
             observer,
             silenced: AtomicBool::new(false),
             gain,
+            eq,
             frames: AtomicU64::new(0),
             rate: AtomicU32::new(0),
+            queued: AtomicU64::new(0),
+            mode,
             base_ms,
         }
     }
@@ -188,14 +234,23 @@ impl Shared {
         self.frames.fetch_add(frames, Ordering::Relaxed);
     }
 
-    /// Position in the track: where playback started plus what was handed to the output.
-    /// It runs ahead of the speaker by the output buffer (a fraction of a second).
+    fn set_queued(&self, frames: u64) {
+        self.queued.store(frames, Ordering::Relaxed);
+    }
+
+    /// Position in the track: where playback started plus what was handed to the output, less
+    /// what the output still holds unplayed. What is left is the output's own small buffer
+    /// (a fraction of a second).
     fn position_ms(&self) -> u64 {
         let rate = u64::from(self.rate.load(Ordering::Relaxed));
         if rate == 0 {
             return self.base_ms;
         }
-        self.base_ms + self.frames.load(Ordering::Relaxed) * 1000 / rate
+        let played = self
+            .frames
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.queued.load(Ordering::Relaxed));
+        self.base_ms + played * 1000 / rate
     }
 
     /// Sleeps until playback is resumed or stopped. No polling.
@@ -226,6 +281,8 @@ pub struct Engine {
     session: Mutex<Option<Session>>,
     observer: Mutex<Option<Observer>>,
     gain: Arc<AtomicU32>,
+    eq: Arc<EqControl>,
+    mode: AtomicU8,
 }
 
 impl Engine {
@@ -236,6 +293,21 @@ impl Engine {
             session: Mutex::new(None),
             observer: Mutex::new(None),
             gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            eq: Arc::new(EqControl::new()),
+            mode: AtomicU8::new(SoundMode::Gaming as u8),
+        }
+    }
+
+    /// Output path for tracks started after this call (a track keeps the mode it began with).
+    pub fn set_mode(&self, mode: SoundMode) {
+        self.mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    pub fn mode(&self) -> SoundMode {
+        if self.mode.load(Ordering::Relaxed) == SoundMode::Professional as u8 {
+            SoundMode::Professional
+        } else {
+            SoundMode::Gaming
         }
     }
 
@@ -247,6 +319,11 @@ impl Engine {
     /// Volume factor for everything played from now on (1.0 = unchanged). Used for ducking.
     pub fn set_gain(&self, gain: f32) {
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The equalizer settings. Changes are picked up by the playing track between two chunks.
+    pub fn eq(&self) -> &EqControl {
+        &self.eq
     }
 
     /// Position in the current track in milliseconds (0 if nothing was played yet).
@@ -274,7 +351,13 @@ impl Engine {
             previous.stop_and_join();
         }
         let observer = lock(&self.observer).clone();
-        let shared = Arc::new(Shared::new(observer, Arc::clone(&self.gain), start_ms));
+        let shared = Arc::new(Shared::new(
+            observer,
+            Arc::clone(&self.gain),
+            Arc::clone(&self.eq),
+            self.mode(),
+            start_ms,
+        ));
         let thread_shared = Arc::clone(&shared);
         let factory = Arc::clone(&self.factory);
         let handle = thread::Builder::new()
@@ -338,7 +421,7 @@ fn thread_main(shared: Arc<Shared>, file: File, factory: SinkFactory, start_ms: 
 fn run(
     shared: &Shared,
     file: File,
-    factory: &(dyn Fn() -> Box<dyn Sink> + Send + Sync),
+    factory: &(dyn Fn(SoundMode) -> Box<dyn Sink> + Send + Sync),
     start_ms: u64,
 ) {
     // `play_track` owns the file and the sink; both are gone when it returns,
@@ -367,10 +450,10 @@ enum Flow {
 fn play_track(
     shared: &Shared,
     file: File,
-    factory: &(dyn Fn() -> Box<dyn Sink> + Send + Sync),
+    factory: &(dyn Fn(SoundMode) -> Box<dyn Sink> + Send + Sync),
     start_ms: u64,
 ) -> Result<State, Error> {
-    let mut dec = Decoder::open(file)?;
+    let mut dec = Decoder::open_with(file, shared.mode == SoundMode::Professional)?;
     if shared.flags().0 {
         return Ok(State::Stopped);
     }
@@ -380,24 +463,31 @@ fn play_track(
         // Restoring a saved position: a failure only means starting from where we are.
         let _ = dec.skip_frames(start_ms * u64::from(info.sample_rate) / 1000);
     }
-    let mut sink = factory();
+    let mut sink = factory(shared.mode);
     sink.open(info)?;
-    let mut buf: Vec<i16> = Vec::with_capacity((CHUNK_FRAMES + 2048) * info.channels as usize);
+    let mut buf: Vec<f32> = Vec::with_capacity((CHUNK_FRAMES + 2048) * info.channels as usize);
+    let mut eq = Equalizer::new(Arc::clone(&shared.eq), info.sample_rate, info.channels as usize);
     let mut pb = Playback { started: false, paused: false, reopen_left: MAX_REOPEN };
-    let result = pump(shared, &mut dec, &mut *sink, &mut buf, info, &mut pb);
+    let result = pump(shared, &mut dec, &mut *sink, &mut buf, &mut eq, info, &mut pb);
     if matches!(result, Ok(State::Ended)) {
         // Natural end: let the buffered tail play out (a stop request cuts it short).
         sink.drain(&|| shared.flags().0);
     }
     sink.close();
-    result
+    match result {
+        // Played to the very end, and the file's own checksum says the audio is not what was
+        // encoded: say so after the music, not instead of it.
+        Ok(State::Ended) if dec.checksum_failed() => Err(Error::new(ErrorKind::Corrupt)),
+        other => other,
+    }
 }
 
 fn pump(
     shared: &Shared,
     dec: &mut Decoder,
     sink: &mut dyn Sink,
-    buf: &mut Vec<i16>,
+    buf: &mut Vec<f32>,
+    eq: &mut Equalizer,
     info: StreamInfo,
     pb: &mut Playback,
 ) -> Result<State, Error> {
@@ -405,10 +495,11 @@ fn pump(
     loop {
         buf.clear();
         let read = dec.read(buf, CHUNK_FRAMES);
+        eq.process(buf);
         let gain = f32::from_bits(shared.gain.load(Ordering::Relaxed));
         if gain < 0.999 {
             for sample in buf.iter_mut() {
-                *sample = (f32::from(*sample) * gain) as i16;
+                *sample *= gain;
             }
         }
         // Play what was decoded even if the read then ended or failed.
@@ -450,6 +541,7 @@ fn gate(
             if pb.started {
                 // A failing pause (output already gone) is dealt with on resume.
                 let _ = sink.pause();
+                shared.set_queued(sink.queued_frames());
             }
             shared.set_state(State::Paused);
         }
@@ -460,7 +552,7 @@ fn gate(
 fn write_all(
     shared: &Shared,
     sink: &mut dyn Sink,
-    samples: &[i16],
+    samples: &[f32],
     info: StreamInfo,
     pb: &mut Playback,
 ) -> Result<Flow, Error> {
@@ -486,12 +578,14 @@ fn write_all(
                     reopen(sink, info, pb, ErrorKind::OutputWrite)?;
                 } else {
                     thread::sleep(IDLE_SLEEP);
+                    shared.set_queued(sink.queued_frames());
                 }
             }
             Ok(frames) => {
                 offset = (offset + frames * channels).min(samples.len());
                 idle = 0;
                 shared.add_frames(frames as u64);
+                shared.set_queued(sink.queued_frames());
             }
             Err(_) => reopen(sink, info, pb, ErrorKind::OutputWrite)?,
         }
@@ -533,6 +627,8 @@ mod tests {
         closes: u32,
         frames: usize,
         drained: bool,
+        /// Everything written, when `Cfg::record` is set.
+        samples: Vec<f32>,
     }
 
     #[derive(Clone, Copy, Default)]
@@ -543,6 +639,8 @@ mod tests {
         fail_all_writes: bool,
         /// 1-based index of one write call that fails (0 = none).
         fail_write_call: u32,
+        /// Keep every sample that was written.
+        record: bool,
     }
 
     struct FakeSink {
@@ -575,7 +673,7 @@ mod tests {
             Ok(())
         }
 
-        fn write(&mut self, samples: &[i16]) -> Result<usize, Error> {
+        fn write(&mut self, samples: &[f32]) -> Result<usize, Error> {
             self.calls += 1;
             if self.cfg.fail_all_writes || self.cfg.fail_write_call == self.calls {
                 return Err(Error::new(ErrorKind::OutputWrite));
@@ -584,7 +682,11 @@ mod tests {
                 thread::sleep(Duration::from_millis(self.cfg.delay_ms));
             }
             let frames = samples.len() / self.channels;
-            lock(&self.rec).frames += frames;
+            let mut rec = lock(&self.rec);
+            rec.frames += frames;
+            if self.cfg.record {
+                rec.samples.extend_from_slice(samples);
+            }
             Ok(frames)
         }
 
@@ -599,7 +701,7 @@ mod tests {
 
     fn engine(rec: &Arc<Mutex<Rec>>, cfg: Cfg) -> Engine {
         let rec = Arc::clone(rec);
-        Engine::new(Arc::new(move || -> Box<dyn Sink> {
+        Engine::new(Arc::new(move |_mode| -> Box<dyn Sink> {
             Box::new(FakeSink { rec: Arc::clone(&rec), cfg, channels: 1, calls: 0 })
         }))
     }
@@ -862,6 +964,154 @@ mod tests {
         assert_eq!(pack_state(State::Idle, None), 0);
         assert_eq!(pack_state(State::Playing, None), 2);
         assert_eq!(pack_state(State::Failed, Some(ErrorKind::Corrupt)), 6 | (6 << 8));
+    }
+
+    /// The 16-bit test ramp as the engine must deliver it.
+    fn ramp(frames: u32, channels: u16) -> Vec<f32> {
+        use crate::testutil::wav_sample;
+        (0..frames)
+            .flat_map(|f| (0..channels).map(move |c| f32::from(wav_sample(f, c)) / 32_768.0))
+            .collect()
+    }
+
+    #[test]
+    fn samples_reach_the_output_bit_for_bit() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { record: true, ..Cfg::default() });
+        e.play(open_temp(&wav_bytes(44_100, 2, 20_000))).expect("play");
+        assert_eq!(wait_final(&e, 20), (State::Ended, None));
+        e.shutdown();
+        assert_eq!(lock(&rec).samples, ramp(20_000, 2));
+    }
+
+    #[test]
+    fn a_24_bit_flac_reaches_the_output_bit_for_bit() {
+        use crate::testutil::{flac_verbatim_bytes, pcm_value};
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { record: true, ..Cfg::default() });
+        e.play(open_temp(&flac_verbatim_bytes(96_000, 2, 24, 20_000))).expect("play");
+        assert_eq!(wait_final(&e, 20), (State::Ended, None));
+        e.shutdown();
+        let r = lock(&rec);
+        assert_eq!(r.opens, vec![StreamInfo { sample_rate: 96_000, channels: 2 }]);
+        assert_eq!(r.samples.len(), 20_000 * 2);
+        for (i, s) in r.samples.iter().enumerate() {
+            let want = pcm_value(24, (i / 2) as u32, (i % 2) as u16);
+            assert_eq!(f64::from(*s) * 8_388_608.0, f64::from(want), "sample {i}");
+        }
+    }
+
+    #[test]
+    fn a_flat_equalizer_changes_nothing() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { record: true, ..Cfg::default() });
+        e.eq().adjust(5, 3);
+        e.eq().adjust(5, -3); // on, every band at 0 dB
+        assert!(e.eq().get().enabled);
+        e.play(open_temp(&wav_bytes(44_100, 2, 20_000))).expect("play");
+        assert_eq!(wait_final(&e, 20), (State::Ended, None));
+        e.shutdown();
+        assert_eq!(lock(&rec).samples, ramp(20_000, 2));
+    }
+
+    #[test]
+    fn an_active_equalizer_changes_what_is_played_and_never_clips() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { record: true, ..Cfg::default() });
+        e.eq().adjust(3, 12); // 250 Hz, +12 dB; the test ramp repeats every 200 frames (220 Hz)
+        e.play(open_temp(&wav_bytes(44_100, 2, 20_000))).expect("play");
+        assert_eq!(wait_final(&e, 20), (State::Ended, None));
+        e.shutdown();
+        let r = lock(&rec);
+        assert_eq!(r.samples.len(), 20_000 * 2);
+        assert_ne!(r.samples, ramp(20_000, 2), "the equalizer must change the sound");
+        assert!(r.samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn professional_mode_verifies_the_checksum_after_playing_everything() {
+        use crate::testutil::{flac_md5, flac_verbatim_with_md5};
+        let _g = lock_fd();
+        let mut bad = flac_md5(2, 24, 20_000);
+        bad[7] ^= 0x10;
+        let bytes = flac_verbatim_with_md5(96_000, 2, 24, 20_000, bad);
+
+        // Gaming: the checksum is not looked at, the track simply ends.
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg::default());
+        e.play(open_temp(&bytes)).expect("play");
+        assert_eq!(wait_final(&e, 20), (State::Ended, None));
+        e.shutdown();
+
+        // Professional: the whole track is played first, then it is reported as damaged.
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg::default());
+        e.set_mode(SoundMode::Professional);
+        e.play(open_temp(&bytes)).expect("play");
+        assert_eq!(wait_final(&e, 20), (State::Failed, Some(ErrorKind::Corrupt)));
+        e.shutdown();
+        let r = lock(&rec);
+        assert_eq!(r.frames, 20_000, "everything was played before the verdict");
+        assert!(r.drained, "the tail was allowed to play out");
+
+        // Professional with a correct checksum ends normally.
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg::default());
+        e.set_mode(SoundMode::Professional);
+        e.play(open_temp(&flac_verbatim_with_md5(96_000, 2, 24, 20_000, flac_md5(2, 24, 20_000))))
+            .expect("play");
+        assert_eq!(wait_final(&e, 20), (State::Ended, None));
+        e.shutdown();
+    }
+
+    #[test]
+    fn the_sink_is_asked_for_the_mode_of_the_track() {
+        let _g = lock_fd();
+        let modes = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&modes);
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let rec2 = Arc::clone(&rec);
+        let e = Engine::new(Arc::new(move |mode| -> Box<dyn Sink> {
+            lock(&seen).push(mode);
+            Box::new(FakeSink { rec: Arc::clone(&rec2), cfg: Cfg::default(), channels: 1, calls: 0 })
+        }));
+        e.play(open_temp(&wav_bytes(44_100, 2, 2_000))).expect("play");
+        assert_eq!(wait_final(&e, 20).0, State::Ended);
+        e.set_mode(SoundMode::Professional);
+        assert_eq!(e.mode(), SoundMode::Professional);
+        e.play(open_temp(&wav_bytes(44_100, 2, 2_000))).expect("play");
+        assert_eq!(wait_final(&e, 20).0, State::Ended);
+        e.shutdown();
+        assert_eq!(*lock(&modes), vec![SoundMode::Gaming, SoundMode::Professional]);
+    }
+
+    #[test]
+    fn ducking_scales_the_samples() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { record: true, ..Cfg::default() });
+        e.set_gain(0.5);
+        e.play(open_temp(&wav_bytes(44_100, 2, 4_410))).expect("play");
+        assert_eq!(wait_final(&e, 20), (State::Ended, None));
+        e.shutdown();
+        let half: Vec<f32> = ramp(4_410, 2).iter().map(|s| s * 0.5).collect();
+        assert_eq!(lock(&rec).samples, half);
+    }
+
+    #[test]
+    fn sixteen_bit_conversion_is_exact_for_sixteen_bit_audio() {
+        for n in i16::MIN..=i16::MAX {
+            assert_eq!(f32_to_i16(f32::from(n) / 32_768.0), n);
+        }
+        assert_eq!(f32_to_i16(1.0), i16::MAX);
+        assert_eq!(f32_to_i16(-1.0), i16::MIN);
+        assert_eq!(f32_to_i16(7.5), i16::MAX);
+        assert_eq!(f32_to_i16(-7.5), i16::MIN);
+        assert_eq!(f32_to_i16(f32::NAN), 0);
     }
 
     /// Runs only when `BW_FIXTURES` points at real MP3/FLAC/OGG/WAV files (see decoder tests).

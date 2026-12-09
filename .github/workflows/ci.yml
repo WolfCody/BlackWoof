@@ -85,11 +85,38 @@ jobs:
           cover="$RUNNER_TEMP/cover.jpg"
           ff -f lavfi -i "testsrc2=size=1500x1500:rate=1" -frames:v 1 -q:v 2 "$cover"
           ff -i fixtures/src_stereo.wav -i "$cover" -map 0:a -map 1:v -c:a libmp3lame -b:a 128k -c:v copy -id3v2_version 3 -metadata:s:v title=Cover -metadata:s:v comment="Cover (front)" fixtures/stereo_cover.mp3
+          # Hi-res FLAC, 24 bit: the decoder must report the real rate and not choke on it.
+          ff -f lavfi -i "sine=frequency=1000:duration=3:sample_rate=96000" -ac 2 -c:a flac -sample_fmt s32 fixtures/hires96k_24bit.flac
+          ff -f lavfi -i "sine=frequency=1000:duration=3:sample_rate=192000" -ac 2 -c:a flac -sample_fmt s32 fixtures/hires192k_24bit.flac
           ls -l fixtures
 
-      - name: Host tests (x86_64, with real MP3/FLAC/OGG fixtures)
+      - name: FLAC reference files (CI only; ffmpeg is not part of the app)
         run: |
-          BW_FIXTURES="$PWD/fixtures" cargo test --lib ${LOCKED:?LOCKED is not set} 2>&1 | tee test-output.txt
+          # Real encoder output at 16 and 24 bit and 44.1/96/192 kHz: full-scale noise (every
+          # bit in use) and tones over a noise floor (so the encoder really predicts and Rice
+          # codes). ffmpeg decodes each file to raw 32-bit integers; the host tests require that
+          # our decoder returns exactly the same samples, bit for bit.
+          ref="$RUNNER_TEMP/flac_ref"
+          mkdir -p "$ref"
+          ff() { ffmpeg -hide_banner -loglevel error -y "$@"; }
+          for rate in 44100 96000 192000; do
+            for spec in s16:16 s32:24; do
+              fmt="${spec%%:*}"; bits="${spec##*:}"
+              ff -f lavfi -i "anoisesrc=color=white:amplitude=0.9:seed=1:duration=2:sample_rate=$rate" \
+                 -f lavfi -i "anoisesrc=color=white:amplitude=0.9:seed=2:duration=2:sample_rate=$rate" \
+                 -filter_complex "amerge=inputs=2" -c:a flac -sample_fmt "$fmt" "$ref/noise${bits}_${rate}.flac"
+              ff -f lavfi -i "aevalsrc=0.4*sin(2*PI*220*t)+0.25*sin(2*PI*997*t)+0.1*sin(2*PI*5003*t)|0.35*sin(2*PI*330*t)+0.2*sin(2*PI*1500*t):d=2:s=$rate" \
+                 -f lavfi -i "anoisesrc=color=pink:amplitude=0.0003:seed=3:duration=2:sample_rate=$rate" \
+                 -filter_complex "[1]aformat=channel_layouts=mono,pan=stereo|c0=c0|c1=c0[n];[0][n]amix=inputs=2:normalize=0" \
+                 -c:a flac -sample_fmt "$fmt" "$ref/tone${bits}_${rate}.flac"
+            done
+          done
+          for f in "$ref"/*.flac; do ff -i "$f" -f s32le "${f%.flac}.s32le"; done
+          ls -l "$ref"
+
+      - name: Host tests (x86_64, with real MP3/FLAC/OGG fixtures and bit-exact FLAC references)
+        run: |
+          BW_FIXTURES="$PWD/fixtures" BW_FLAC_REF="$RUNNER_TEMP/flac_ref" cargo test --lib ${LOCKED:?LOCKED is not set} 2>&1 | tee test-output.txt
 
       - name: Build APK (with native library and DEX repeatability check)
         run: |

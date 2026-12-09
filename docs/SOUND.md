@@ -1,0 +1,122 @@
+# BLACK WOOF — Sound: Gaming and Professional modes, equalizer, hi-res FLAC
+
+## Scope
+
+This milestone changes only the sound path and adds two text screens. It is all Rust: no
+Java file is touched. The new screens use the existing line protocol of `ui.rs`
+(`K|library` already means "any screen that is not the player", so the Android Back key
+works on them without a Java change).
+
+New dependencies, both pure Rust, both pinned exactly:
+
+- `rtrb =0.4.1`: lock-free single-producer/single-consumer ring (no dependencies of its own).
+- `rubato =5.1.0`, `default-features = false`: only the sinc resampler. The FFT resamplers
+  (`realfft`, `rustfft`) are not compiled in. `rust-version` is raised from 1.85 to 1.87
+  because rubato needs it (CI uses 1.90.0).
+
+Still true: no `INTERNET`, no logging, no diagnostic counters, nothing persisted except the
+last playback. The sound mode and the equalizer are session-only, like the language and the
+red text colour.
+
+## Screens
+
+`[ SOUND ]` on the player opens **Sound**:
+
+- a two-row list: `Gaming - Symphonia` and `Professional - ULTRA HD` (the chosen one has `>`);
+  Gaming is the default;
+- two lines about the chosen mode;
+- `[ EQUALIZER ]` and `[ BACK ]`.
+
+Choosing a mode while a track is playing restarts that track at the same position so the
+new path is heard at once; a paused track is restarted and paused again.
+
+**Equalizer**: an on/off line, ten bands (31 Hz to 16 kHz, octaves) in a scrollable list,
+and `[ -3 ] [ -1 ] [ +1 ] [ +3 ]` for the chosen band (tap a row to choose it), `[ RESET ]`,
+`[ BACK ]`. Range is +-12 dB in 1 dB steps. Touching a band switches the equalizer on.
+`RESET` sets every band to 0 dB and leaves the switch alone.
+
+## Signal path
+
+```
+Gaming:        file -> Symphonia -> f32 -> [equalizer] -> [ducking] -> AAudio shared, float,
+                                                                      POWER_SAVING, file's rate
+Professional:  file -> Symphonia (+ MD5 check) -> f32 -> [equalizer] -> [ducking]
+                    -> [rubato, only if the device's rate differs]
+                    -> ring (about 0.5 s) -> data callback -> AAudio exclusive, integer
+```
+
+Nothing else is in the path: no dither, no limiter, no resampling in Gaming mode, no
+volume change unless the system ducks.
+
+### Bit exactness
+
+Symphonia hands 16- and 24-bit FLAC/WAV samples as left-justified 32-bit integers; the
+conversion to f32 is a division by a power of two, which is exact for up to 24 bits. The
+old path converted to 16-bit integers and silently dropped the low 8 bits of 24-bit audio.
+Outputs that take integers get the samples left-aligned in their word (`n << 8` for 24 bit
+in 32), which is what a DAC expects. 32-bit FLAC keeps 24 bits (the limit of f32 and of
+every DAC). The accepted sample-rate ceiling is raised from 192 kHz to 384 kHz.
+
+What is checked automatically (`cargo test --lib`):
+
+- 16- and 24-bit FLAC and 24-bit WAV decode to exactly the original integers (a FLAC writer
+  in the tests produces files of known content with correct CRCs);
+- through the engine, a 24-bit/96 kHz FLAC reaches the output sink bit for bit;
+- in CI, real ffmpeg-encoded FLAC (16 and 24 bit, 44.1/96/192 kHz; full-scale noise and
+  predictable tones) decodes to the same samples, bit for bit, as ffmpeg's own decoder;
+- equalizer off or flat leaves samples untouched (bit-exact); with a boost, a full-scale tone
+  stays inside +-1.0 (the preamp is the measured peak of the combined response).
+
+### Professional: how the stream is chosen
+
+1. The file's own sample rate, exclusive mode, formats in the order 32-bit integer
+   (Android 12+), float, whatever the device prefers. Only an exclusive stream that really
+   runs at the file's rate is kept: that is the bit-perfect case (typically a USB DAC).
+2. Otherwise the device's own rate: an exclusive stream if there is one, else shared. If its
+   rate differs from the file's, rubato resamples (windowed sinc, 256 taps, BlackmanHarris2,
+   cubic interpolation over 256 sub-positions, f64 inside). The resampler is not created when
+   the rates match. Measured in the tests: distortion and noise below -110 dB on a 1 kHz tone,
+   20 kHz tone level within 0.05 dB, a 30 kHz tone is removed rather than folded.
+3. Android answers "exclusive" with a shared stream when it cannot do better, so exclusivity
+   is judged on what was granted, not on what was asked.
+
+The callback (`ultra::Feeder::fill_raw`) only moves samples from the ring into AAudio's
+buffer and writes silence when the ring is empty. It does not allocate, lock, call into
+Java or log; a panic inside it is caught and costs one buffer of silence. A broken stream
+(device unplugged) raises a flag from AAudio's error callback; the engine sees it on its next
+write and reopens the output, which runs the negotiation again.
+
+At the end of a FLAC track, the decoder compares the audio with the MD5 stored in the file.
+A mismatch is reported after the track has played to its end (`ErrorKind::Corrupt`); files
+without a stored MD5 are not checked.
+
+## Deliberate choices and their reasons
+
+- **Oboe is not used.** It is C++, it writes to logcat (the CI forbids logging APIs and the
+  project forbids Oboe), and everything asked of it (exclusive mode, 32-bit integer output,
+  fallbacks) is available in AAudio, which the project already calls directly.
+- **`libflac-rs` is not used.** It is a pure-Rust port, but `decode(&[u8])` works on a whole
+  file in memory and returns the whole song as one `Vec<i32>`: a 10-minute 24-bit/96 kHz
+  track is about 460 MB. Symphonia streams one packet at a time and has the same MD5 check.
+- **The ring holds about 0.5 s, not 1.5 s.** The engine decodes ahead by `ultra::FILL_MS`;
+  an equalizer or volume change is heard that long after it is made. One constant to change.
+  The saved position accounts for what the ring still holds (`Sink::queued_frames`).
+- **No JNI query of `AudioManager`.** The device's native rate and format are found by
+  opening a stream without asking for one and reading what AAudio reports; no Java glue.
+- **Professional costs more battery** than Gaming (exclusive low-latency streams wake the CPU
+  every few milliseconds, and a resampler runs if the rates differ). Gaming stays the default.
+
+## Validation boundary
+
+CI can check that the code compiles, the host tests pass and the APK has the expected
+contents. It cannot show what a particular phone does with an exclusive stream. **None of
+the Android output code (`aaudio.rs`, the callback, the negotiation against a real HAL) has
+run on a device yet.** The negotiation and the whole sink are tested on the host against a
+fake device that behaves like the Android cases (a USB DAC, a phone locked at 48 kHz, a
+shared-only device, a device that takes nothing).
+
+The owner should test on Android 15 / ARM64: both modes, a 16-bit/44.1 kHz and a
+24-bit/96 kHz FLAC on the phone speaker or wired headphones and, if available, a USB DAC;
+pause/resume and switching the mode in the middle of a track; unplugging the DAC; the
+equalizer (a change is heard after about half a second in Professional); and whether other
+apps' sounds are muted while Professional mode plays in exclusive mode.

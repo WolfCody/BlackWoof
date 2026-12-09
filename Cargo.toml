@@ -6,7 +6,8 @@ resolver = "2"
 name = "blackwoof"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.85"
+# 1.87: the resampler crate (rubato 5.1) needs it. CI builds with 1.90.0.
+rust-version = "1.87"
 publish = false
 description = "BLACK WOOF: offline audio engine (Stage 2)"
 
@@ -27,6 +28,17 @@ symphonia = { version = "=0.6.0", default-features = false, features = [
 # `max_level_off` sets the static level to Off in every profile, release included.
 # CI fails unless exactly one `log` version is resolved and it has this feature.
 log = { version = "0.4", features = ["max_level_off"] }
+
+# ULTRA HD output only (src/ultra.rs).
+# Lock-free single-producer/single-consumer ring between the decoding thread and the audio
+# callback: the callback must never wait, lock or allocate. No dependencies of its own.
+rtrb = "=0.4.1"
+
+# Our own high-quality resampler, used only when the device locks its sample rate (44.1 kHz
+# music on an output that runs at 48 kHz only): windowed sinc in f64 instead of leaving the
+# job to Android's mixer. default-features = false drops the FFT resamplers (realfft and
+# rustfft); only the sinc resampler is used. rubato's optional `log` feature stays off.
+rubato = { version = "=5.1.0", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Rust -> Java calls: the service learns about the end of playback from Rust (and, in a later

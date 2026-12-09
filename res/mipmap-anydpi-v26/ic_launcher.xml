@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- minSdk is 28, so every supported device draws adaptive icons; no legacy PNGs are needed.
-     The wolf is black, so the background is the framework's plain white. -->
+     The icon is one picture, the wolf with headphones, that fills the whole 108 dp layer. His
+     head and headphones sit inside the 66 dp safe zone, so no launcher mask can cut them. The
+     foreground is empty. -->
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@android:color/white" />
-    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <background android:drawable="@drawable/ic_wolf" />
+    <foreground android:drawable="@android:color/transparent" />
 </adaptive-icon>

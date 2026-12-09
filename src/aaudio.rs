@@ -3,13 +3,27 @@
 //! AAudio streams are not thread-safe, so a stream is created, used and closed on the
 //! playback thread only. Output is blocking writes, so the thread sleeps while the system
 //! drains the buffer. No logging: failures come back as `Error` values.
+//!
+//! Quality: the stream is opened as 32-bit float at the file's own sample rate and channel
+//! count. Float is what Android's mixer works in and holds every 16/24-bit sample exactly, so
+//! this code truncates and resamples nothing; whatever the device can do beyond that is the
+//! system's decision. 16-bit PCM is only a fallback for a device that refuses float.
+//!
+//! Two users of this file:
+//! * `AAudioSink`: the Gaming mode. Blocking writes into a shared stream.
+//! * `AAudioDevice`: the Professional mode. An exclusive (or, if the system insists, shared)
+//!   stream with a data callback, which only pulls from the ring that `ultra` fills.
 
 use std::os::raw::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use crate::audio_engine::Sink;
+use crate::audio_engine::{f32_to_i16, Sink};
 use crate::decoder::StreamInfo;
 use crate::error::{Error, ErrorKind};
+use crate::ultra::{Device, Feeder, Granted, OutFormat, Request};
 
 #[repr(C)]
 struct AAudioStreamBuilder {
@@ -24,9 +38,18 @@ struct AAudioStream {
 // Values from <aaudio/AAudio.h>.
 const OK: i32 = 0;
 const DIRECTION_OUTPUT: i32 = 0;
+const SHARING_EXCLUSIVE: i32 = 0;
 const SHARING_SHARED: i32 = 1;
+const FORMAT_UNSPECIFIED: i32 = 0;
 const FORMAT_PCM_I16: i32 = 1;
+const FORMAT_PCM_FLOAT: i32 = 2;
+/// API 31 and later; older systems refuse these two and the negotiation moves on.
+const FORMAT_PCM_I24_PACKED: i32 = 3;
+const FORMAT_PCM_I32: i32 = 4;
+const PERFORMANCE_NONE: i32 = 10;
 const PERFORMANCE_POWER_SAVING: i32 = 11;
+const PERFORMANCE_LOW_LATENCY: i32 = 12;
+const CALLBACK_CONTINUE: i32 = 0;
 const USAGE_MEDIA: i32 = 1;
 const CONTENT_TYPE_MUSIC: i32 = 2;
 const STATE_PAUSING: i32 = 5;
@@ -40,8 +63,24 @@ const DRAIN_SLICE_NS: i64 = 100_000_000;
 /// 30 slices of 100 ms: the longest wait for the tail of the buffer to play out.
 const DRAIN_MAX_SLICES: u32 = 30;
 
+type DataCallback = unsafe extern "C" fn(*mut AAudioStream, *mut c_void, *mut c_void, i32) -> i32;
+type ErrorCallback = unsafe extern "C" fn(*mut AAudioStream, *mut c_void, i32);
+
 #[link(name = "aaudio")]
 extern "C" {
+    fn AAudioStreamBuilder_setDataCallback(
+        builder: *mut AAudioStreamBuilder,
+        callback: Option<DataCallback>,
+        user_data: *mut c_void,
+    );
+    fn AAudioStreamBuilder_setErrorCallback(
+        builder: *mut AAudioStreamBuilder,
+        callback: Option<ErrorCallback>,
+        user_data: *mut c_void,
+    );
+    fn AAudioStream_getSharingMode(stream: *mut AAudioStream) -> i32;
+    fn AAudioStream_getBufferSizeInFrames(stream: *mut AAudioStream) -> i32;
+
     fn AAudio_createStreamBuilder(builder: *mut *mut AAudioStreamBuilder) -> i32;
     fn AAudioStreamBuilder_setDirection(builder: *mut AAudioStreamBuilder, direction: i32);
     fn AAudioStreamBuilder_setSharingMode(builder: *mut AAudioStreamBuilder, mode: i32);
@@ -87,59 +126,86 @@ pub struct AAudioSink {
     channels: usize,
     /// `requestStart` succeeded and the stream has not been stopped since.
     started: bool,
+    /// The stream takes 16-bit integers (the fallback); `write` converts into `pcm`.
+    int16: bool,
+    pcm: Vec<i16>,
 }
 
 impl AAudioSink {
     pub fn new() -> AAudioSink {
-        AAudioSink { stream: ptr::null_mut(), channels: 0, started: false }
+        AAudioSink {
+            stream: ptr::null_mut(),
+            channels: 0,
+            started: false,
+            int16: false,
+            pcm: Vec::new(),
+        }
     }
+}
+
+/// Opens an output stream for `info` and returns it, or null on any failure (nothing leaks).
+/// `format` is the format asked for. The stream must match the data in rate and channel
+/// count and come back as float or 16-bit: a different rate would play at the wrong speed.
+///
+/// # Safety
+/// Plain NDK calls. The builder is deleted before returning; a stream that does not match
+/// is closed here, so the only stream that leaves this function is one the caller owns.
+unsafe fn open_stream(info: StreamInfo, format: i32) -> *mut AAudioStream {
+    let mut builder: *mut AAudioStreamBuilder = ptr::null_mut();
+    if AAudio_createStreamBuilder(&mut builder) != OK || builder.is_null() {
+        return ptr::null_mut();
+    }
+    AAudioStreamBuilder_setDirection(builder, DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setSharingMode(builder, SHARING_SHARED);
+    // Music, not games: battery over latency (the system picks the buffer sizes).
+    AAudioStreamBuilder_setPerformanceMode(builder, PERFORMANCE_POWER_SAVING);
+    AAudioStreamBuilder_setUsage(builder, USAGE_MEDIA);
+    AAudioStreamBuilder_setContentType(builder, CONTENT_TYPE_MUSIC);
+    AAudioStreamBuilder_setFormat(builder, format);
+    AAudioStreamBuilder_setSampleRate(builder, info.sample_rate as i32);
+    AAudioStreamBuilder_setChannelCount(builder, info.channels as i32);
+
+    let mut stream: *mut AAudioStream = ptr::null_mut();
+    let result = AAudioStreamBuilder_openStream(builder, &mut stream);
+    AAudioStreamBuilder_delete(builder);
+    if result != OK || stream.is_null() {
+        return ptr::null_mut();
+    }
+
+    let actual = AAudioStream_getFormat(stream);
+    let same = AAudioStream_getSampleRate(stream) == info.sample_rate as i32
+        && AAudioStream_getChannelCount(stream) == info.channels as i32
+        && (actual == FORMAT_PCM_FLOAT || actual == FORMAT_PCM_I16);
+    if !same {
+        AAudioStream_close(stream);
+        return ptr::null_mut();
+    }
+
+    // Use the whole buffer: fewer wake-ups, more tolerance to a busy CPU.
+    let capacity = AAudioStream_getBufferCapacityInFrames(stream);
+    if capacity > 0 {
+        AAudioStream_setBufferSizeInFrames(stream, capacity);
+    }
+    stream
 }
 
 impl Sink for AAudioSink {
     fn open(&mut self, info: StreamInfo) -> Result<(), Error> {
         self.close();
-        let failed = Error::new(ErrorKind::OutputOpen);
-        // SAFETY: plain NDK calls. `builder` is deleted before leaving the block and the
-        // stream pointer is stored only after the format was verified.
-        unsafe {
-            let mut builder: *mut AAudioStreamBuilder = ptr::null_mut();
-            if AAudio_createStreamBuilder(&mut builder) != OK || builder.is_null() {
-                return Err(failed);
+        // SAFETY: `open_stream` returns null or a live stream that this sink then owns. The
+        // stream pointer is stored only after the format is known.
+        let (stream, actual) = unsafe {
+            let mut stream = open_stream(info, FORMAT_PCM_FLOAT);
+            if stream.is_null() {
+                stream = open_stream(info, FORMAT_PCM_I16);
             }
-            AAudioStreamBuilder_setDirection(builder, DIRECTION_OUTPUT);
-            AAudioStreamBuilder_setSharingMode(builder, SHARING_SHARED);
-            // Music, not games: battery over latency (the system picks the buffer sizes).
-            AAudioStreamBuilder_setPerformanceMode(builder, PERFORMANCE_POWER_SAVING);
-            AAudioStreamBuilder_setUsage(builder, USAGE_MEDIA);
-            AAudioStreamBuilder_setContentType(builder, CONTENT_TYPE_MUSIC);
-            AAudioStreamBuilder_setFormat(builder, FORMAT_PCM_I16);
-            AAudioStreamBuilder_setSampleRate(builder, info.sample_rate as i32);
-            AAudioStreamBuilder_setChannelCount(builder, info.channels as i32);
-
-            let mut stream: *mut AAudioStream = ptr::null_mut();
-            let result = AAudioStreamBuilder_openStream(builder, &mut stream);
-            AAudioStreamBuilder_delete(builder);
-            if result != OK || stream.is_null() {
-                return Err(failed);
+            if stream.is_null() {
+                return Err(Error::new(ErrorKind::OutputOpen));
             }
-
-            // Refuse a stream that does not match the data: a different rate would play
-            // at the wrong speed. The error shows up on the first device test.
-            let same = AAudioStream_getSampleRate(stream) == info.sample_rate as i32
-                && AAudioStream_getChannelCount(stream) == info.channels as i32
-                && AAudioStream_getFormat(stream) == FORMAT_PCM_I16;
-            if !same {
-                AAudioStream_close(stream);
-                return Err(failed);
-            }
-
-            // Use the whole buffer: fewer wake-ups, more tolerance to a busy CPU.
-            let capacity = AAudioStream_getBufferCapacityInFrames(stream);
-            if capacity > 0 {
-                AAudioStream_setBufferSizeInFrames(stream, capacity);
-            }
-            self.stream = stream;
-        }
+            (stream, AAudioStream_getFormat(stream))
+        };
+        self.stream = stream;
+        self.int16 = actual == FORMAT_PCM_I16;
         self.channels = info.channels as usize;
         self.started = false;
         Ok(())
@@ -170,7 +236,7 @@ impl Sink for AAudioSink {
         Ok(())
     }
 
-    fn write(&mut self, samples: &[i16]) -> Result<usize, Error> {
+    fn write(&mut self, samples: &[f32]) -> Result<usize, Error> {
         if self.stream.is_null() || self.channels == 0 {
             return Err(Error::new(ErrorKind::OutputWrite));
         }
@@ -178,16 +244,17 @@ impl Sink for AAudioSink {
         if frames == 0 {
             return Ok(0);
         }
-        // SAFETY: `samples` holds at least `frames * channels` i16 values and outlives the
-        // call; the stream was opened as 16-bit PCM with `channels` channels.
-        let written = unsafe {
-            AAudioStream_write(
-                self.stream,
-                samples.as_ptr() as *const c_void,
-                frames,
-                WRITE_TIMEOUT_NS,
-            )
+        let used = frames as usize * self.channels;
+        let data: *const c_void = if self.int16 {
+            self.pcm.clear();
+            self.pcm.extend(samples[..used].iter().map(|&s| f32_to_i16(s)));
+            self.pcm.as_ptr() as *const c_void
+        } else {
+            samples.as_ptr() as *const c_void
         };
+        // SAFETY: `data` points at `frames * channels` values in the format the stream was
+        // opened with (f32 from `samples`, or i16 from `pcm`); both outlive the call.
+        let written = unsafe { AAudioStream_write(self.stream, data, frames, WRITE_TIMEOUT_NS) };
         if written < 0 {
             Err(Error::new(ErrorKind::OutputWrite))
         } else {
@@ -249,6 +316,258 @@ impl Sink for AAudioSink {
 }
 
 impl Drop for AAudioSink {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+// ---- Professional mode: a stream with a data callback ---------------------------------------
+
+/// Shared between the error callback (another thread) and the engine thread.
+struct Flags {
+    failed: AtomicBool,
+}
+
+/// The data callback. Runs on AAudio's real-time thread: it only moves samples from the ring
+/// into the buffer AAudio hands over (`ultra::Feeder::fill_raw`). No allocation, no lock, no
+/// system call, no JNI, no logging. A panic is caught and costs one buffer of silence instead
+/// of the whole process.
+unsafe extern "C" fn data_callback(
+    _stream: *mut AAudioStream,
+    user: *mut c_void,
+    audio: *mut c_void,
+    frames: i32,
+) -> i32 {
+    // SAFETY: `user` is the `Box<Feeder>` made in `attach`. It is freed only after
+    // `AAudioStream_close` has returned, after which no callback runs, and AAudio never runs
+    // two data callbacks of one stream at the same time.
+    let feeder = &mut *(user as *mut Feeder);
+    let frames = frames.max(0) as usize;
+    let _ = catch_unwind(AssertUnwindSafe(|| feeder.fill_raw(audio, frames)));
+    CALLBACK_CONTINUE
+}
+
+/// Called by AAudio on its own thread when the stream breaks (a device was unplugged). It only
+/// raises a flag; the engine thread sees it on its next write and reopens the output.
+unsafe extern "C" fn error_callback(_stream: *mut AAudioStream, user: *mut c_void, _error: i32) {
+    // SAFETY: `user` is the `Arc<Flags>` raw pointer made in `attach`, released only after the
+    // stream is closed.
+    let flags = &*(user as *const Flags);
+    flags.failed.store(true, Ordering::SeqCst);
+}
+
+fn to_aaudio(format: OutFormat) -> i32 {
+    match format {
+        OutFormat::F32 => FORMAT_PCM_FLOAT,
+        OutFormat::I32 => FORMAT_PCM_I32,
+        OutFormat::I24 => FORMAT_PCM_I24_PACKED,
+        OutFormat::I16 => FORMAT_PCM_I16,
+    }
+}
+
+fn from_aaudio(format: i32) -> Option<OutFormat> {
+    match format {
+        FORMAT_PCM_FLOAT => Some(OutFormat::F32),
+        FORMAT_PCM_I32 => Some(OutFormat::I32),
+        FORMAT_PCM_I24_PACKED => Some(OutFormat::I24),
+        FORMAT_PCM_I16 => Some(OutFormat::I16),
+        _ => None,
+    }
+}
+
+/// The Android stream behind `ultra::UltraSink`.
+pub struct AAudioDevice {
+    stream: *mut AAudioStream,
+    /// The callback's end of the ring, boxed so that its address (the callback's user data)
+    /// does not move. Freed in `close`, after the stream.
+    feeder: *mut Feeder,
+    flags: Option<Arc<Flags>>,
+    /// One more strong reference to `flags`, owned by the error callback's user data.
+    flags_raw: *const Flags,
+    started: bool,
+    buffer_frames: u64,
+}
+
+impl AAudioDevice {
+    pub fn new() -> AAudioDevice {
+        AAudioDevice {
+            stream: ptr::null_mut(),
+            feeder: ptr::null_mut(),
+            flags: None,
+            flags_raw: ptr::null(),
+            started: false,
+            buffer_frames: 0,
+        }
+    }
+
+    /// Pauses a started stream and gives the pause a moment to take effect, so that no data
+    /// callback is running when this returns (bounded wait).
+    ///
+    /// # Safety
+    /// `self.stream` must be a live stream.
+    unsafe fn pause_and_wait(&mut self) -> bool {
+        if AAudioStream_requestPause(self.stream) != OK {
+            return false;
+        }
+        let state = AAudioStream_getState(self.stream);
+        if state == STATE_PAUSING {
+            let mut next: i32 = state;
+            let _ = AAudioStream_waitForStateChange(self.stream, state, &mut next, PAUSE_WAIT_NS);
+        }
+        true
+    }
+}
+
+impl Device for AAudioDevice {
+    fn attach(&mut self, feeder: Feeder) {
+        self.close();
+        self.feeder = Box::into_raw(Box::new(feeder));
+        let flags = Arc::new(Flags { failed: AtomicBool::new(false) });
+        self.flags_raw = Arc::into_raw(Arc::clone(&flags));
+        self.flags = Some(flags);
+    }
+
+    fn try_open(&mut self, request: &Request) -> Option<Granted> {
+        if self.feeder.is_null() {
+            return None;
+        }
+        if !self.stream.is_null() {
+            self.discard();
+        }
+        // SAFETY: plain NDK calls. The builder is deleted on every path. The user data pointers
+        // (`feeder`, `flags_raw`) stay valid until `close`, which runs after the stream is
+        // closed. A stream is stored in `self` only after it passed every check below.
+        unsafe {
+            let mut builder: *mut AAudioStreamBuilder = ptr::null_mut();
+            if AAudio_createStreamBuilder(&mut builder) != OK || builder.is_null() {
+                return None;
+            }
+            AAudioStreamBuilder_setDirection(builder, DIRECTION_OUTPUT);
+            if request.exclusive {
+                AAudioStreamBuilder_setSharingMode(builder, SHARING_EXCLUSIVE);
+                AAudioStreamBuilder_setPerformanceMode(builder, PERFORMANCE_LOW_LATENCY);
+            } else {
+                AAudioStreamBuilder_setSharingMode(builder, SHARING_SHARED);
+                AAudioStreamBuilder_setPerformanceMode(builder, PERFORMANCE_NONE);
+            }
+            AAudioStreamBuilder_setUsage(builder, USAGE_MEDIA);
+            AAudioStreamBuilder_setContentType(builder, CONTENT_TYPE_MUSIC);
+            AAudioStreamBuilder_setFormat(
+                builder,
+                request.format.map_or(FORMAT_UNSPECIFIED, to_aaudio),
+            );
+            AAudioStreamBuilder_setSampleRate(builder, request.rate.map_or(0, |r| r as i32));
+            AAudioStreamBuilder_setChannelCount(builder, request.channels as i32);
+            AAudioStreamBuilder_setDataCallback(
+                builder,
+                Some(data_callback),
+                self.feeder as *mut c_void,
+            );
+            AAudioStreamBuilder_setErrorCallback(
+                builder,
+                Some(error_callback),
+                self.flags_raw as *mut c_void,
+            );
+
+            let mut stream: *mut AAudioStream = ptr::null_mut();
+            let result = AAudioStreamBuilder_openStream(builder, &mut stream);
+            AAudioStreamBuilder_delete(builder);
+            if result != OK || stream.is_null() {
+                return None;
+            }
+
+            let rate = AAudioStream_getSampleRate(stream);
+            let channels = AAudioStream_getChannelCount(stream);
+            let format = from_aaudio(AAudioStream_getFormat(stream));
+            let exclusive = AAudioStream_getSharingMode(stream) == SHARING_EXCLUSIVE;
+            let Some(format) = format else {
+                AAudioStream_close(stream);
+                return None;
+            };
+            if rate <= 0 || channels != request.channels as i32 {
+                AAudioStream_close(stream);
+                return None;
+            }
+
+            // The stream is open but not started, so no callback can be running yet.
+            (*self.feeder).configure(format, request.channels);
+            let capacity = AAudioStream_getBufferCapacityInFrames(stream);
+            if capacity > 0 {
+                AAudioStream_setBufferSizeInFrames(stream, capacity);
+            }
+            self.buffer_frames = AAudioStream_getBufferSizeInFrames(stream).max(0) as u64;
+            self.stream = stream;
+            self.started = false;
+            Some(Granted { rate: rate as u32, format, exclusive })
+        }
+    }
+
+    fn discard(&mut self) {
+        if self.stream.is_null() {
+            return;
+        }
+        // SAFETY: `stream` is live and owned here. When close returns no callback runs.
+        unsafe {
+            let _ = AAudioStream_close(self.stream);
+        }
+        self.stream = ptr::null_mut();
+        self.started = false;
+    }
+
+    fn start(&mut self) -> bool {
+        if self.stream.is_null() {
+            return false;
+        }
+        // SAFETY: `stream` is live and owned here.
+        if unsafe { AAudioStream_requestStart(self.stream) } != OK {
+            return false;
+        }
+        self.started = true;
+        true
+    }
+
+    fn pause(&mut self) -> bool {
+        if self.stream.is_null() {
+            return false;
+        }
+        // SAFETY: `stream` is live and owned here.
+        unsafe { self.pause_and_wait() }
+    }
+
+    fn buffered_frames(&self) -> u64 {
+        self.buffer_frames
+    }
+
+    fn failed(&self) -> bool {
+        self.flags.as_ref().is_some_and(|f| f.failed.load(Ordering::Relaxed))
+    }
+
+    fn close(&mut self) {
+        if !self.stream.is_null() {
+            // SAFETY: `stream` is live and owned here.
+            unsafe {
+                if self.started {
+                    let _ = self.pause_and_wait();
+                }
+            }
+            self.discard();
+        }
+        // The stream is closed, so nothing runs the callbacks any more: their data can go.
+        if !self.feeder.is_null() {
+            // SAFETY: made by `Box::into_raw` in `attach`, freed exactly once here.
+            unsafe { drop(Box::from_raw(self.feeder)) };
+            self.feeder = ptr::null_mut();
+        }
+        if !self.flags_raw.is_null() {
+            // SAFETY: made by `Arc::into_raw` in `attach`, released exactly once here.
+            unsafe { drop(Arc::from_raw(self.flags_raw)) };
+            self.flags_raw = ptr::null();
+        }
+        self.flags = None;
+    }
+}
+
+impl Drop for AAudioDevice {
     fn drop(&mut self) {
         self.close();
     }

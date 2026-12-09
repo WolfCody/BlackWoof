@@ -9,14 +9,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::audio_engine::{Engine, State};
+use crate::equalizer::BANDS;
 use crate::error::ErrorKind;
 use crate::fd::take_fd;
 use crate::media_session;
 use crate::playlist::{Playlist, Track};
 use crate::storage::{self, Last};
 use crate::ui::{
-    self, Lang, Note, Screen, View, ID_BACK, ID_ITEM_BASE, ID_LANG, ID_MUSIC, ID_NEXT,
-    ID_PLAY_PAUSE, ID_PREV, ID_RED, ID_REFRESH, ID_REPEAT, ID_SHUFFLE,
+    self, Lang, Note, Screen, View, ID_BACK, ID_EQ, ID_EQ_DOWN1, ID_EQ_DOWN3, ID_EQ_RESET,
+    ID_EQ_TOGGLE, ID_EQ_UP1, ID_EQ_UP3, ID_ITEM_BASE, ID_LANG, ID_MUSIC, ID_NEXT, ID_PLAY_PAUSE,
+    ID_PREV, ID_RED, ID_REFRESH, ID_REPEAT, ID_SHUFFLE, ID_SOUND, MODES,
 };
 
 /// Effects returned to Java: things only an Activity or Service can do.
@@ -74,12 +76,16 @@ struct Core {
     note: Note,
     /// Paused by a short audio focus loss, so it resumes by itself when focus returns.
     auto_paused: bool,
+    /// The equalizer band the -3/-1/+1/+3 buttons act on.
+    eq_sel: usize,
 }
 
 #[derive(Default)]
 struct Outcome {
     start: Option<(Track, u64)>,
     effects: i32,
+    /// The track is restarted only to apply another sound mode and was paused: pause it again.
+    pause_after: bool,
 }
 
 pub struct Controller {
@@ -103,6 +109,7 @@ impl Controller {
                 red: false,
                 note: Note::None,
                 auto_paused: false,
+                eq_sel: 0,
             }),
         }
     }
@@ -147,7 +154,20 @@ impl Controller {
                 }
                 ID_REPEAT => core.playlist.cycle_repeat(),
                 ID_MUSIC | ID_REFRESH => out.effects = self.open_library(&mut core),
-                ID_BACK => core.screen = Screen::Player,
+                ID_BACK => {
+                    core.screen = match core.screen {
+                        Screen::Equalizer => Screen::Sound,
+                        _ => Screen::Player,
+                    }
+                }
+                ID_SOUND => core.screen = Screen::Sound,
+                ID_EQ => core.screen = Screen::Equalizer,
+                ID_EQ_TOGGLE => self.engine.eq().toggle(),
+                ID_EQ_DOWN3 => self.engine.eq().adjust(core.eq_sel, -3),
+                ID_EQ_DOWN1 => self.engine.eq().adjust(core.eq_sel, -1),
+                ID_EQ_UP1 => self.engine.eq().adjust(core.eq_sel, 1),
+                ID_EQ_UP3 => self.engine.eq().adjust(core.eq_sel, 3),
+                ID_EQ_RESET => self.engine.eq().reset(),
                 ID_LANG => {
                     core.lang = match core.lang {
                         Lang::Ru => Lang::En,
@@ -155,13 +175,23 @@ impl Controller {
                     }
                 }
                 ID_RED => core.red = !core.red,
-                i if i >= ID_ITEM_BASE => out.start = Self::select(&mut core, (i - ID_ITEM_BASE) as usize),
+                i if i >= ID_ITEM_BASE => {
+                    let row = (i - ID_ITEM_BASE) as usize;
+                    match core.screen {
+                        Screen::Equalizer => core.eq_sel = row.min(BANDS - 1),
+                        Screen::Sound => out = self.choose_mode(&mut core, row),
+                        _ => out.start = Self::select(&mut core, row),
+                    }
+                }
                 _ => {}
             }
         }
         let mut effects = out.effects;
         if let Some((track, at)) = out.start {
             effects |= self.start(track, at);
+            if out.pause_after {
+                self.engine.pause();
+            }
         }
         self.platform.ui_changed();
         effects
@@ -367,20 +397,43 @@ impl Controller {
             shuffle: core.playlist.shuffle(),
             repeat: core.playlist.repeat(),
             note: core.note,
-            list_len: core.playlist.len(),
+            list_len: Self::rows(&core),
+            mode: self.engine.mode(),
+            eq: self.engine.eq().get(),
+            eq_sel: core.eq_sel,
         })
     }
 
+    /// Row `index` of the list on the current screen (tracks, the two sound modes or the
+    /// equalizer bands).
     pub fn item(&self, index: usize) -> String {
         let core = self.core();
-        match core.playlist.track(index) {
-            Some(track) => ui::item_text(track, core.lang),
-            None => String::new(),
+        match core.screen {
+            Screen::Sound if index < MODES => {
+                ui::mode_row_text(index, self.engine.mode(), core.lang)
+            }
+            Screen::Equalizer if index < BANDS => {
+                let gain = self.engine.eq().get().gains[index];
+                ui::eq_row_text(index, gain, index == core.eq_sel, core.lang)
+            }
+            Screen::Player | Screen::Library => match core.playlist.track(index) {
+                Some(track) => ui::item_text(track, core.lang),
+                None => String::new(),
+            },
+            _ => String::new(),
         }
     }
 
     pub fn item_count(&self) -> usize {
-        self.core().playlist.len()
+        Self::rows(&self.core())
+    }
+
+    fn rows(core: &Core) -> usize {
+        match core.screen {
+            Screen::Sound => MODES,
+            Screen::Equalizer => BANDS,
+            Screen::Player | Screen::Library => core.playlist.len(),
+        }
     }
 
     // ---- internals ---------------------------------------------------------------------
@@ -398,12 +451,31 @@ impl Controller {
                 Outcome::default()
             }
             _ => match core.current.clone() {
-                Some(track) => Outcome { start: Some((track, core.restore_ms)), effects: 0 },
+                Some(track) => Outcome { start: Some((track, core.restore_ms)), ..Outcome::default() },
                 None => {
                     core.note = Note::NoTrack;
                     Outcome::default()
                 }
             },
+        }
+    }
+
+    /// A row of the Sound list was pressed. A track that is playing (or paused) is restarted at
+    /// the same place so the new path is heard at once; a paused one stays paused.
+    fn choose_mode(&self, core: &mut Core, row: usize) -> Outcome {
+        let mode = ui::mode_of(row);
+        if mode == self.engine.mode() {
+            return Outcome::default();
+        }
+        self.engine.set_mode(mode);
+        let state = self.engine.state().0;
+        match (&core.current, state) {
+            (Some(track), State::Playing | State::Paused) => Outcome {
+                start: Some((track.clone(), self.engine.position_ms())),
+                pause_after: state == State::Paused,
+                ..Outcome::default()
+            },
+            _ => Outcome::default(),
         }
     }
 
@@ -548,5 +620,189 @@ fn strip_extension(name: &str) -> String {
     match name.rfind('.') {
         Some(dot) if dot > 0 => name[..dot].to_string(),
         _ => name.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio_engine::{Sink, SoundMode};
+    use crate::decoder::StreamInfo;
+    use crate::error::Error;
+    use crate::testutil::{lock_fd, open_temp, wav_bytes};
+    use crate::ui::ID_PLAY_PAUSE;
+    use std::os::fd::IntoRawFd;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// The phone side, faked: a long WAV for every track and a count of how often it was asked.
+    struct FakePlatform {
+        opens: AtomicUsize,
+        wav: Vec<u8>,
+    }
+
+    impl Platform for FakePlatform {
+        fn open_fd(&self, _uri: &str) -> Option<i32> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Some(open_temp(&self.wav).into_raw_fd())
+        }
+        fn query_tracks(&self) -> Option<String> {
+            Some("1\tOne\tA\n2\tTwo\tB\n".to_string())
+        }
+        fn has_audio_permission(&self) -> bool {
+            true
+        }
+        fn display_name(&self, _uri: &str) -> Option<String> {
+            None
+        }
+        fn show_session(&self, _state: i32, _title: &str, _artist: &str, _actions: i32) {}
+        fn stop_service(&self) {}
+        fn request_focus(&self) {}
+        fn abandon_focus(&self) {}
+        fn ui_changed(&self) {}
+    }
+
+    /// An output that takes real time per write, so a track stays "playing" for a while.
+    struct SlowSink {
+        channels: usize,
+    }
+
+    impl Sink for SlowSink {
+        fn open(&mut self, info: StreamInfo) -> Result<(), Error> {
+            self.channels = info.channels as usize;
+            Ok(())
+        }
+        fn start(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn pause(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn write(&mut self, samples: &[f32]) -> Result<usize, Error> {
+            std::thread::sleep(Duration::from_millis(8));
+            Ok(samples.len() / self.channels)
+        }
+        fn drain(&mut self, _should_abort: &dyn Fn() -> bool) {}
+        fn close(&mut self) {}
+    }
+
+    fn controller(frames: u32) -> (Controller, Arc<FakePlatform>) {
+        let platform = Arc::new(FakePlatform {
+            opens: AtomicUsize::new(0),
+            wav: wav_bytes(44_100, 1, frames),
+        });
+        let engine = Engine::new(Arc::new(|_mode| -> Box<dyn Sink> { Box::new(SlowSink { channels: 1 }) }));
+        let as_platform: Arc<dyn Platform> = platform.clone();
+        (Controller::new(engine, as_platform), platform)
+    }
+
+    fn wait_for(c: &Controller, want: State) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while c.engine().state().0 != want {
+            assert!(Instant::now() < deadline, "never reached {want:?}, now {:?}", c.engine().state());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_sound_list_marks_the_chosen_mode_and_choosing_changes_it() {
+        let (c, _) = controller(1_000);
+        c.click(ID_SOUND);
+        let screen = c.screen();
+        assert!(screen.contains("K|library"));
+        assert_eq!(c.item_count(), MODES);
+        assert!(c.item(0).starts_with("> "), "{}", c.item(0));
+        assert!(c.item(1).starts_with("  "), "{}", c.item(1));
+        c.click(ID_ITEM_BASE + 1);
+        assert_eq!(c.engine().mode(), SoundMode::Professional);
+        assert!(c.item(1).starts_with("> "));
+        assert!(c.item(0).starts_with("  "));
+        c.click(ID_ITEM_BASE);
+        assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        c.shutdown();
+    }
+
+    #[test]
+    fn the_equalizer_buttons_act_on_the_chosen_band() {
+        let (c, _) = controller(1_000);
+        c.click(ID_SOUND);
+        c.click(ID_EQ);
+        assert_eq!(c.item_count(), BANDS);
+        assert!(c.screen().contains("ВЫКЛ"));
+        c.click(ID_ITEM_BASE + 5); // 1 kHz
+        assert!(c.item(5).starts_with('>'));
+        assert!(c.item(4).starts_with(' '));
+        c.click(ID_EQ_UP3);
+        let eq = c.engine().eq().get();
+        assert_eq!(eq.gains[5], 3);
+        assert!(eq.enabled, "touching a band switches the equalizer on");
+        assert!(c.screen().contains("ВКЛ"));
+        c.click(ID_EQ_DOWN1);
+        assert_eq!(c.engine().eq().get().gains[5], 2);
+        for _ in 0..10 {
+            c.click(ID_EQ_UP3);
+        }
+        assert_eq!(c.engine().eq().get().gains[5], 12);
+        assert!(c.item(5).contains("+12"), "{}", c.item(5));
+        assert_eq!(c.engine().eq().get().gains[4], 0, "other bands untouched");
+        c.click(ID_EQ_RESET);
+        assert_eq!(c.engine().eq().get().gains, [0; BANDS]);
+        assert!(c.engine().eq().get().enabled);
+        c.click(ID_EQ_TOGGLE);
+        assert!(!c.engine().eq().get().enabled);
+        assert!(c.screen().contains("ВЫКЛ"));
+        c.shutdown();
+    }
+
+    #[test]
+    fn back_walks_up_one_level_at_a_time() {
+        let (c, _) = controller(1_000);
+        c.click(ID_SOUND);
+        c.click(ID_EQ);
+        assert!(c.screen().contains("K|library"));
+        c.click(ID_BACK);
+        assert!(c.screen().contains("LIST|2"), "back from the equalizer lands on Sound");
+        c.click(ID_BACK);
+        assert!(c.screen().contains("K|player"));
+        c.shutdown();
+    }
+
+    #[test]
+    fn switching_the_mode_restarts_a_playing_track_and_keeps_a_paused_one_paused() {
+        let _g = lock_fd();
+        let (c, platform) = controller(1_500_000); // about three seconds with SlowSink
+        c.click(ID_MUSIC);
+        c.click(ID_ITEM_BASE); // the first track
+        assert_eq!(platform.opens.load(Ordering::SeqCst), 1);
+        wait_for(&c, State::Playing);
+
+        c.click(ID_SOUND);
+        c.click(ID_ITEM_BASE + 1); // Professional while playing
+        assert_eq!(c.engine().mode(), SoundMode::Professional);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), 2, "the track was reopened");
+        wait_for(&c, State::Playing);
+
+        c.click(ID_ITEM_BASE + 1); // the mode it already has: nothing happens
+        assert_eq!(platform.opens.load(Ordering::SeqCst), 2);
+
+        c.click(ID_BACK);
+        c.click(ID_PLAY_PAUSE);
+        wait_for(&c, State::Paused);
+        c.click(ID_SOUND);
+        c.click(ID_ITEM_BASE); // Gaming while paused
+        assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), 3);
+        wait_for(&c, State::Paused);
+        c.shutdown();
+    }
+
+    #[test]
+    fn switching_the_mode_with_nothing_playing_only_stores_it() {
+        let (c, platform) = controller(1_000);
+        c.click(ID_SOUND);
+        c.click(ID_ITEM_BASE + 1);
+        assert_eq!(c.engine().mode(), SoundMode::Professional);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), 0);
+        c.shutdown();
     }
 }

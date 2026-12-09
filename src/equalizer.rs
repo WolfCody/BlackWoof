@@ -1,0 +1,496 @@
+//! Ten-band graphic equalizer. Session-only: the settings live in RAM and are never saved.
+//!
+//! Two halves:
+//! * `EqControl` is the settings, shared between the screen (controller) and the playback
+//!   thread. Every change bumps a version number.
+//! * `Equalizer` is the filter, owned by one playback thread. Between two chunks it looks at
+//!   the version and, only if it changed, rebuilds its coefficients. No locks while filtering.
+//!
+//! Quality rules:
+//! * Off, or on with every band at 0 dB: the samples are not touched at all (bit-exact).
+//! * The filter maths run in f64 (state and coefficients); audio stays f32 outside.
+//! * A boost never clips: the preamp is the measured peak of the combined response, so a
+//!   full-scale tone cannot leave the +-1.0 range. Cuts alone need no preamp.
+//! * A band whose centre lies too close to the Nyquist frequency is skipped (low sample
+//!   rates), never folded.
+//! * No dither, no limiter, no resampling: nothing that could colour the sound.
+
+use std::f64::consts::{PI, SQRT_2};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub const BANDS: usize = 10;
+/// Octave-spaced centres, the ISO nominal values 31.5 Hz ... 16 kHz.
+pub const FREQS_HZ: [f64; BANDS] =
+    [31.5, 63.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0];
+pub const MAX_GAIN_DB: i8 = 12;
+pub const MIN_GAIN_DB: i8 = -12;
+
+/// One octave wide at the -3 dB points of a +-6 dB boost: the usual graphic-EQ choice.
+const Q: f64 = SQRT_2;
+/// A band is used only if its centre is below this fraction of the sample rate.
+const MAX_FREQ_RATIO: f64 = 0.45;
+/// Response is searched for its peak on this many log-spaced points.
+const PEAK_POINTS: usize = 192;
+/// Filter state smaller than this is flushed to zero (denormals are slow on ARM).
+const TINY: f64 = 1e-30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EqSettings {
+    pub enabled: bool,
+    /// Gain of every band in whole dB, `MIN_GAIN_DB..=MAX_GAIN_DB`.
+    pub gains: [i8; BANDS],
+}
+
+impl EqSettings {
+    pub const FLAT: EqSettings = EqSettings { enabled: false, gains: [0; BANDS] };
+}
+
+/// The shared settings. All methods are quick; the lock is never held while calling out.
+pub struct EqControl {
+    version: AtomicU32,
+    settings: Mutex<EqSettings>,
+}
+
+impl Default for EqControl {
+    fn default() -> Self {
+        EqControl::new()
+    }
+}
+
+impl EqControl {
+    pub fn new() -> EqControl {
+        EqControl { version: AtomicU32::new(0), settings: Mutex::new(EqSettings::FLAT) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, EqSettings> {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn changed(&self) {
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn get(&self) -> EqSettings {
+        *self.lock()
+    }
+
+    pub fn toggle(&self) {
+        {
+            let mut s = self.lock();
+            s.enabled = !s.enabled;
+        }
+        self.changed();
+    }
+
+    /// Moves one band by `delta` dB (clamped). Touching a band switches the equalizer on:
+    /// changing something that stays silent would only confuse.
+    pub fn adjust(&self, band: usize, delta: i8) {
+        {
+            let mut s = self.lock();
+            let Some(gain) = s.gains.get_mut(band) else {
+                return;
+            };
+            *gain = gain.saturating_add(delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+            s.enabled = true;
+        }
+        self.changed();
+    }
+
+    /// Every band back to 0 dB. The on/off switch stays as it is.
+    pub fn reset(&self) {
+        {
+            let mut s = self.lock();
+            s.gains = [0; BANDS];
+        }
+        self.changed();
+    }
+
+    fn version(&self) -> u32 {
+        self.version.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Coef {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+/// Peaking filter (RBJ "Audio EQ Cookbook"): `gain_db` at `freq`, unity far away.
+fn peaking(freq: f64, gain_db: f64, rate: f64) -> Coef {
+    let a = 10f64.powf(gain_db / 40.0);
+    let w0 = 2.0 * PI * freq / rate;
+    let alpha = w0.sin() / (2.0 * Q);
+    let cos = w0.cos();
+    let a0 = 1.0 + alpha / a;
+    Coef {
+        b0: (1.0 + alpha * a) / a0,
+        b1: (-2.0 * cos) / a0,
+        b2: (1.0 - alpha * a) / a0,
+        a1: (-2.0 * cos) / a0,
+        a2: (1.0 - alpha / a) / a0,
+    }
+}
+
+/// Magnitude of one section at `freq`, as a plain factor.
+fn magnitude(c: &Coef, freq: f64, rate: f64) -> f64 {
+    let w = 2.0 * PI * freq / rate;
+    let (c1, s1, c2, s2) = (w.cos(), w.sin(), (2.0 * w).cos(), (2.0 * w).sin());
+    let num_re = c.b0 + c.b1 * c1 + c.b2 * c2;
+    let num_im = -(c.b1 * s1 + c.b2 * s2);
+    let den_re = 1.0 + c.a1 * c1 + c.a2 * c2;
+    let den_im = -(c.a1 * s1 + c.a2 * s2);
+    ((num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im)).sqrt()
+}
+
+/// The highest point of the combined response of `coefs`, in dB (20 Hz up to the usable top).
+/// A coarse log-spaced search finds the hill, a ternary search then climbs to its exact top,
+/// so the preamp is not a hair too small.
+fn peak_db(coefs: &[Coef], rate: f64) -> f64 {
+    let response = |f: f64| -> f64 {
+        20.0 * coefs.iter().map(|c| magnitude(c, f, rate)).product::<f64>().log10()
+    };
+    let lo = 20.0f64;
+    let hi = (MAX_FREQ_RATIO * rate).min(20_000.0).max(lo * 2.0);
+    let step = (hi / lo).ln() / (PEAK_POINTS - 1) as f64;
+    let at = |i: isize| lo * (step * i as f64).exp();
+    let mut best = f64::MIN;
+    let mut best_i = 0isize;
+    for i in 0..PEAK_POINTS as isize {
+        let value = response(at(i));
+        if value > best {
+            best = value;
+            best_i = i;
+        }
+    }
+    let (mut a, mut b) = (at(best_i - 1), at(best_i + 1));
+    for _ in 0..40 {
+        let m1 = a + (b - a) / 3.0;
+        let m2 = b - (b - a) / 3.0;
+        if response(m1) < response(m2) {
+            a = m1;
+        } else {
+            b = m2;
+        }
+    }
+    best.max(response((a + b) / 2.0))
+}
+
+/// The filter for one playback. Mono and stereo (any channel count works).
+pub struct Equalizer {
+    control: Arc<EqControl>,
+    rate: f64,
+    channels: usize,
+    /// Version of the settings the coefficients were built from.
+    seen: Option<u32>,
+    coefs: [Coef; BANDS],
+    /// Bands that filter right now, in order.
+    active: Vec<usize>,
+    /// Which bands were active at the last rebuild (a newly active band starts from silence).
+    was_active: [bool; BANDS],
+    /// Linear preamp in front of the filters.
+    pre: f64,
+    /// Two delay values per band and channel: `state[band * channels + channel]`.
+    state: Vec<[f64; 2]>,
+}
+
+impl Equalizer {
+    pub fn new(control: Arc<EqControl>, sample_rate: u32, channels: usize) -> Equalizer {
+        let channels = channels.max(1);
+        Equalizer {
+            control,
+            rate: f64::from(sample_rate.max(1)),
+            channels,
+            seen: None,
+            coefs: [Coef::default(); BANDS],
+            active: Vec::with_capacity(BANDS),
+            was_active: [false; BANDS],
+            pre: 1.0,
+            state: vec![[0.0; 2]; BANDS * channels],
+        }
+    }
+
+    /// Filters interleaved samples in place. Call between chunks only: it first picks up any
+    /// change of the settings.
+    pub fn process(&mut self, samples: &mut [f32]) {
+        self.refresh();
+        if self.active.is_empty() {
+            return;
+        }
+        let channels = self.channels;
+        let pre = self.pre;
+        for frame in samples.chunks_exact_mut(channels) {
+            for (ch, sample) in frame.iter_mut().enumerate() {
+                let mut x = f64::from(*sample) * pre;
+                for &band in &self.active {
+                    let c = &self.coefs[band];
+                    let z = &mut self.state[band * channels + ch];
+                    // Direct form II transposed.
+                    let y = c.b0 * x + z[0];
+                    z[0] = c.b1 * x - c.a1 * y + z[1];
+                    z[1] = c.b2 * x - c.a2 * y;
+                    x = y;
+                }
+                *sample = x as f32;
+            }
+        }
+        for z in self.state.iter_mut() {
+            for v in z.iter_mut() {
+                if v.abs() < TINY {
+                    *v = 0.0;
+                }
+            }
+        }
+    }
+
+    fn refresh(&mut self) {
+        let version = self.control.version();
+        if self.seen == Some(version) {
+            return;
+        }
+        // Version first, settings second: a change in between is simply picked up next time.
+        self.seen = Some(version);
+        let settings = self.control.get();
+        self.rebuild(&settings);
+    }
+
+    fn rebuild(&mut self, settings: &EqSettings) {
+        let limit = MAX_FREQ_RATIO * self.rate;
+        self.active.clear();
+        let mut used = [Coef::default(); BANDS];
+        for band in 0..BANDS {
+            let gain = settings.gains[band];
+            let on = settings.enabled && gain != 0 && FREQS_HZ[band] <= limit;
+            if on {
+                self.coefs[band] = peaking(FREQS_HZ[band], f64::from(gain), self.rate);
+                used[self.active.len()] = self.coefs[band];
+                self.active.push(band);
+                if !self.was_active[band] {
+                    for ch in 0..self.channels {
+                        self.state[band * self.channels + ch] = [0.0; 2];
+                    }
+                }
+            }
+            self.was_active[band] = on;
+        }
+        self.pre = if self.active.is_empty() {
+            1.0
+        } else {
+            let peak = peak_db(&used[..self.active.len()], self.rate).max(0.0);
+            10f64.powf(-peak / 20.0)
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn control(enabled: bool, gains: [i8; BANDS]) -> Arc<EqControl> {
+        let c = Arc::new(EqControl::new());
+        for (band, g) in gains.iter().enumerate() {
+            if *g != 0 {
+                c.adjust(band, *g);
+            }
+        }
+        if !enabled {
+            // adjust() switches the equalizer on; a test that wants it off switches it back.
+            if c.get().enabled {
+                c.toggle();
+            }
+        }
+        c
+    }
+
+    fn sine(freq: f64, rate: f64, frames: usize, amp: f64) -> Vec<f32> {
+        (0..frames).map(|n| (amp * (2.0 * PI * freq * n as f64 / rate).sin()) as f32).collect()
+    }
+
+    /// Peak amplitude after the first `skip` samples (lets the filter settle).
+    fn peak_after(samples: &[f32], skip: usize) -> f32 {
+        samples[skip..].iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    }
+
+    fn db(ratio: f64) -> f64 {
+        20.0 * ratio.log10()
+    }
+
+    #[test]
+    fn centre_gain_is_exactly_the_requested_gain() {
+        for rate in [44_100.0, 96_000.0, 192_000.0] {
+            for (band, freq) in FREQS_HZ.iter().enumerate() {
+                for gain in [-12.0, -5.0, 3.0, 12.0] {
+                    let c = peaking(*freq, gain, rate);
+                    let got = db(magnitude(&c, *freq, rate));
+                    assert!((got - gain).abs() < 0.01, "band {band} rate {rate}: {got} vs {gain}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn far_away_frequencies_are_left_alone() {
+        let c = peaking(1_000.0, 12.0, 44_100.0);
+        assert!(db(magnitude(&c, 30.0, 44_100.0)).abs() < 0.3);
+        assert!(db(magnitude(&c, 18_000.0, 44_100.0)).abs() < 0.3);
+    }
+
+    #[test]
+    fn off_and_flat_do_not_touch_the_samples() {
+        let original = sine(440.0, 44_100.0, 4_096, 0.7);
+        for (enabled, gains) in [(false, [0i8; BANDS]), (false, [6; BANDS]), (true, [0; BANDS])] {
+            let mut eq = Equalizer::new(control(enabled, gains), 44_100, 1);
+            let mut data = original.clone();
+            eq.process(&mut data);
+            assert_eq!(data, original, "enabled {enabled}, gains {gains:?}");
+        }
+    }
+
+    #[test]
+    fn a_boost_never_clips_a_full_scale_tone() {
+        let mut gains = [0i8; BANDS];
+        gains[5] = 12;
+        let mut eq = Equalizer::new(control(true, gains), 44_100, 1);
+        let mut data = sine(1_000.0, 44_100.0, 44_100, 1.0);
+        eq.process(&mut data);
+        let peak = peak_after(&data, 8_000);
+        assert!(peak <= 1.00001, "peak {peak}");
+        assert!(peak > 0.99, "the boosted band should still reach full scale, peak {peak}");
+    }
+
+    #[test]
+    fn the_rest_of_the_spectrum_is_lowered_by_the_preamp() {
+        let mut gains = [0i8; BANDS];
+        gains[5] = 6;
+        let mut eq = Equalizer::new(control(true, gains), 44_100, 1);
+        let mut data = sine(80.0, 44_100.0, 44_100, 0.5);
+        eq.process(&mut data);
+        let got = db(f64::from(peak_after(&data, 20_000)) / 0.5);
+        assert!((got + 6.0).abs() < 1.0, "80 Hz should be about -6 dB, got {got}");
+    }
+
+    #[test]
+    fn cuts_alone_need_no_preamp() {
+        let mut gains = [0i8; BANDS];
+        gains[3] = -6;
+        let mut eq = Equalizer::new(control(true, gains), 44_100, 1);
+        let mut data = sine(5_000.0, 44_100.0, 44_100, 0.5);
+        eq.process(&mut data);
+        let got = db(f64::from(peak_after(&data, 8_000)) / 0.5);
+        assert!(got.abs() < 0.3, "5 kHz far from the cut should stay put, got {got}");
+        let mut at_band = sine(250.0, 44_100.0, 44_100, 0.5);
+        Equalizer::new(control(true, gains), 44_100, 1).process(&mut at_band);
+        let got = db(f64::from(peak_after(&at_band, 20_000)) / 0.5);
+        assert!((got + 6.0).abs() < 0.3, "250 Hz should be -6 dB, got {got}");
+    }
+
+    #[test]
+    fn bands_near_the_nyquist_frequency_are_skipped() {
+        // 22.05 kHz audio: 16 kHz is above 0.45 * rate (9.9 kHz) and must do nothing.
+        let mut gains = [0i8; BANDS];
+        gains[9] = 12;
+        let mut eq = Equalizer::new(control(true, gains), 22_050, 1);
+        let original = sine(5_000.0, 22_050.0, 4_096, 0.5);
+        let mut data = original.clone();
+        eq.process(&mut data);
+        assert_eq!(data, original);
+    }
+
+    #[test]
+    fn stays_finite_and_bounded_at_every_rate_with_everything_maxed() {
+        for rate in [8_000u32, 22_050, 44_100, 48_000, 96_000, 192_000, 384_000] {
+            for gains in [[12i8; BANDS], [-12; BANDS], [12, -12, 12, -12, 12, -12, 12, -12, 12, -12]] {
+                let mut eq = Equalizer::new(control(true, gains), rate, 2);
+                // A deterministic pseudo-random signal in [-0.5, 0.5].
+                let mut x: u32 = 12345;
+                let mut data: Vec<f32> = (0..rate as usize / 2 * 2)
+                    .map(|_| {
+                        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (x >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                    })
+                    .collect();
+                eq.process(&mut data);
+                assert!(data.iter().all(|s| s.is_finite()), "rate {rate}: non-finite output");
+                assert!(data.iter().all(|s| s.abs() < 8.0), "rate {rate}: runaway output");
+            }
+        }
+    }
+
+    #[test]
+    fn channels_are_filtered_independently() {
+        let mut gains = [0i8; BANDS];
+        gains[5] = 12;
+        let mut eq = Equalizer::new(control(true, gains), 44_100, 2);
+        let tone = sine(1_000.0, 44_100.0, 8_192, 0.4);
+        // Left carries the tone, right is silent.
+        let mut data: Vec<f32> = tone.iter().flat_map(|s| [*s, 0.0]).collect();
+        eq.process(&mut data);
+        assert!(data.iter().skip(1).step_by(2).all(|s| *s == 0.0), "right channel must stay silent");
+        assert!(data.iter().step_by(2).any(|s| s.abs() > 0.1));
+    }
+
+    #[test]
+    fn changes_are_picked_up_between_chunks_and_switching_off_is_exact_again() {
+        let ctl = Arc::new(EqControl::new());
+        let mut eq = Equalizer::new(Arc::clone(&ctl), 44_100, 1);
+        let original = sine(1_000.0, 44_100.0, 4_096, 0.3);
+
+        let mut data = original.clone();
+        eq.process(&mut data);
+        assert_eq!(data, original, "starts flat and off");
+
+        ctl.adjust(5, 6);
+        let mut data = original.clone();
+        eq.process(&mut data);
+        assert_ne!(data, original, "a band was moved: the sound must change");
+
+        ctl.toggle(); // off
+        let mut data = original.clone();
+        eq.process(&mut data);
+        assert_eq!(data, original, "off again: untouched");
+
+        ctl.toggle(); // on again: starts from silence, no leftover state
+        let mut first = original.clone();
+        eq.process(&mut first);
+        let mut fresh_eq = Equalizer::new(Arc::clone(&ctl), 44_100, 1);
+        let mut second = original.clone();
+        fresh_eq.process(&mut second);
+        assert_eq!(first, second, "a band that was off starts from a clean state");
+    }
+
+    #[test]
+    fn controls_clamp_and_ignore_bad_bands() {
+        let c = EqControl::new();
+        for _ in 0..10 {
+            c.adjust(0, 3);
+        }
+        assert_eq!(c.get().gains[0], MAX_GAIN_DB);
+        for _ in 0..20 {
+            c.adjust(0, -3);
+        }
+        assert_eq!(c.get().gains[0], MIN_GAIN_DB);
+        let before = c.get();
+        c.adjust(BANDS, 1); // no such band
+        c.adjust(usize::MAX, -1);
+        assert_eq!(c.get(), before);
+        c.reset();
+        assert_eq!(c.get().gains, [0; BANDS]);
+        assert!(c.get().enabled, "reset keeps the switch");
+    }
+
+    #[test]
+    fn touching_a_band_switches_the_equalizer_on() {
+        let c = EqControl::new();
+        assert!(!c.get().enabled);
+        c.adjust(2, 1);
+        assert!(c.get().enabled);
+        c.toggle();
+        assert!(!c.get().enabled);
+        c.toggle();
+        assert!(c.get().enabled);
+    }
+}

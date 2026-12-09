@@ -6,12 +6,14 @@
 
 pub mod audio_engine;
 pub mod decoder;
+pub mod equalizer;
 pub mod error;
 pub mod guard;
 pub mod media_session;
 pub mod playlist;
 pub mod storage;
 pub mod ui;
+pub mod ultra;
 
 #[cfg(unix)]
 pub mod fd;

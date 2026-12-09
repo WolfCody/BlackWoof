@@ -4,12 +4,15 @@
 //!
 //! Screen format, one line per row, fields separated by `|`:
 //!   `S|gray` or `S|red`        text color for the whole screen
-//!   `K|player` or `K|library`  which screen this is (for the Back key)
+//!   `K|player` or `K|library`  which screen this is (for the Back key); `library` stands for
+//!                              every screen except the player (Sound, Equalizer, Music)
 //!   `T|text`                   plain text
 //!   `B|id|text`                one pressable text
 //!   `H|id|text|id|text|...`    pressable texts side by side
 //!   `LIST|n`                   a list of n rows; row i is asked with the item call
 
+use crate::audio_engine::SoundMode;
+use crate::equalizer::{EqSettings, BANDS, FREQS_HZ};
 use crate::error::ErrorKind;
 use crate::playlist::{Repeat, Track};
 
@@ -23,6 +26,14 @@ pub const ID_LANG: i32 = 7;
 pub const ID_RED: i32 = 8;
 pub const ID_REFRESH: i32 = 9;
 pub const ID_BACK: i32 = 10;
+pub const ID_SOUND: i32 = 11;
+pub const ID_EQ: i32 = 12;
+pub const ID_EQ_TOGGLE: i32 = 13;
+pub const ID_EQ_DOWN3: i32 = 14;
+pub const ID_EQ_DOWN1: i32 = 15;
+pub const ID_EQ_UP1: i32 = 16;
+pub const ID_EQ_UP3: i32 = 17;
+pub const ID_EQ_RESET: i32 = 18;
 /// List row `i` is reported as `ID_ITEM_BASE + i`.
 pub const ID_ITEM_BASE: i32 = 1000;
 
@@ -36,6 +47,8 @@ pub enum Lang {
 pub enum Screen {
     Player,
     Library,
+    Sound,
+    Equalizer,
 }
 
 /// The one-line message under the controls.
@@ -60,6 +73,10 @@ pub struct View<'a> {
     pub repeat: Repeat,
     pub note: Note,
     pub list_len: usize,
+    pub mode: SoundMode,
+    pub eq: EqSettings,
+    /// The band the -3/-1/+1/+3 buttons act on.
+    pub eq_sel: usize,
 }
 
 const RULE: &str = "------------------------";
@@ -107,6 +124,65 @@ pub fn item_text(track: &Track, lang: Lang) -> String {
     let title = if track.title.is_empty() { unknown } else { track.title.as_str() };
     let artist = if track.artist.is_empty() { unknown } else { track.artist.as_str() };
     clean(&format!("{} — {}", title, artist))
+}
+
+/// Number of rows of the Sound list (the two modes).
+pub const MODES: usize = 2;
+
+pub fn mode_of(index: usize) -> SoundMode {
+    if index == 0 {
+        SoundMode::Gaming
+    } else {
+        SoundMode::Professional
+    }
+}
+
+/// One row of the Sound list; the chosen mode is marked with `>`.
+pub fn mode_row_text(index: usize, mode: SoundMode, lang: Lang) -> String {
+    let name = if index == 0 {
+        pick(lang, "Игровой - Symphonia", "Gaming - Symphonia")
+    } else {
+        pick(lang, "Профессиональный - ULTRA HD", "Professional - ULTRA HD")
+    };
+    let chosen = mode_of(index) == mode;
+    format!("{} {}", if chosen { ">" } else { " " }, name)
+}
+
+/// Two short lines about the chosen mode. Nothing here promises more than the device allows.
+fn mode_help(mode: SoundMode, lang: Lang) -> &'static str {
+    match mode {
+        SoundMode::Gaming => pick(
+            lang,
+            "Symphonia, общий вывод Android, 32-бит float. Бережёт батарею и процессор, пока вы играете.",
+            "Symphonia, Android shared output, 32-bit float. Easy on battery and CPU while you play.",
+        ),
+        SoundMode::Professional => pick(
+            lang,
+            "MAX FLAC 100: эксклюзивный вывод, если устройство позволяет; целочисленные отсчёты; проверка MD5 у FLAC. Больше батареи.",
+            "MAX FLAC 100: exclusive output when the device allows it; integer samples; FLAC MD5 check. More battery.",
+        ),
+    }
+}
+
+fn band_label(band: usize, lang: Lang) -> String {
+    let hz = FREQS_HZ[band];
+    if hz < 1000.0 {
+        format!("{} {}", hz as u32, pick(lang, "Гц", "Hz"))
+    } else {
+        format!("{} {}", (hz / 1000.0) as u32, pick(lang, "кГц", "kHz"))
+    }
+}
+
+/// One row of the equalizer list: `>  125 Hz   +3 dB`. The chosen band is marked with `>`.
+pub fn eq_row_text(band: usize, gain: i8, chosen: bool, lang: Lang) -> String {
+    let gain = if gain == 0 { "0".to_string() } else { format!("{:+}", gain) };
+    format!(
+        "{} {:>6}  {:>3} {}",
+        if chosen { ">" } else { " " },
+        band_label(band, lang),
+        gain,
+        pick(lang, "дБ", "dB")
+    )
 }
 
 pub fn render(v: &View) -> String {
@@ -171,9 +247,14 @@ pub fn render(v: &View) -> String {
             ));
             line(format!("T|{}", RULE));
             line(format!(
-                "H|{}|{}|{}|{}|{}|{}",
+                "H|{}|{}|{}|{}",
                 ID_MUSIC,
                 pick(lang, "[ МУЗЫКА ]", "[ MUSIC ]"),
+                ID_SOUND,
+                pick(lang, "[ ЗВУК ]", "[ SOUND ]")
+            ));
+            line(format!(
+                "H|{}|{}|{}|{}",
                 ID_LANG,
                 "[ RU/EN ]",
                 ID_RED,
@@ -204,6 +285,151 @@ pub fn render(v: &View) -> String {
                 pick(lang, "[ НАЗАД ]", "[ BACK ]")
             ));
         }
+        Screen::Sound => {
+            line(format!("T|{}", pick(lang, "ЗВУК", "SOUND")));
+            line(format!("T|{}", RULE));
+            line(format!("LIST|{}", MODES));
+            line(format!("T|{}", RULE));
+            line(format!("T|{}", mode_help(v.mode, lang)));
+            line(format!("T|{}", RULE));
+            line(format!(
+                "H|{}|{}|{}|{}",
+                ID_EQ,
+                pick(lang, "[ ЭКВАЛАЙЗЕР ]", "[ EQUALIZER ]"),
+                ID_BACK,
+                pick(lang, "[ НАЗАД ]", "[ BACK ]")
+            ));
+        }
+        Screen::Equalizer => {
+            line(format!("T|{}", pick(lang, "ЭКВАЛАЙЗЕР", "EQUALIZER")));
+            line(format!("T|{}", RULE));
+            line(format!(
+                "B|{}|{} {}",
+                ID_EQ_TOGGLE,
+                pick(lang, "Эквалайзер:", "Equalizer:"),
+                match (v.eq.enabled, lang) {
+                    (true, Lang::Ru) => "ВКЛ",
+                    (true, Lang::En) => "ON",
+                    (false, Lang::Ru) => "ВЫКЛ",
+                    (false, Lang::En) => "OFF",
+                }
+            ));
+            line(format!("LIST|{}", BANDS));
+            line(format!("T|{}", RULE));
+            line(format!(
+                "H|{}|[ -3 ]|{}|[ -1 ]|{}|[ +1 ]|{}|[ +3 ]",
+                ID_EQ_DOWN3, ID_EQ_DOWN1, ID_EQ_UP1, ID_EQ_UP3
+            ));
+            line(format!(
+                "H|{}|{}|{}|{}",
+                ID_EQ_RESET,
+                pick(lang, "[ СБРОС ]", "[ RESET ]"),
+                ID_BACK,
+                pick(lang, "[ НАЗАД ]", "[ BACK ]")
+            ));
+        }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(screen: Screen, lang: Lang) -> View<'static> {
+        View {
+            screen,
+            lang,
+            red: false,
+            title: "Song",
+            artist: "Artist",
+            playing: false,
+            shuffle: false,
+            repeat: Repeat::Off,
+            note: Note::None,
+            list_len: 3,
+            mode: SoundMode::Gaming,
+            eq: EqSettings::FLAT,
+            eq_sel: 0,
+        }
+    }
+
+    /// Java parses these lines without asking questions: a malformed one would crash the
+    /// Activity. Every screen, both languages, every line must be well formed.
+    #[test]
+    fn every_screen_is_well_formed_for_the_java_renderer() {
+        for screen in [Screen::Player, Screen::Library, Screen::Sound, Screen::Equalizer] {
+            for lang in [Lang::Ru, Lang::En] {
+                let text = render(&view(screen, lang));
+                let mut lines = text.lines();
+                assert!(matches!(lines.next(), Some("S|gray")));
+                let key = lines.next().expect("K line");
+                assert!(key == "K|player" || key == "K|library", "{key}");
+                assert_eq!(key == "K|player", screen == Screen::Player);
+                for line in lines {
+                    let parts: Vec<&str> = line.split('|').collect();
+                    match parts[0] {
+                        "T" => assert!(parts.len() >= 2, "{line}"),
+                        "B" => {
+                            assert!(parts.len() >= 3, "{line}");
+                            assert!(parts[1].parse::<i32>().is_ok(), "{line}");
+                        }
+                        "H" => {
+                            // id|text pairs after the tag: an even number of fields
+                            assert!(parts.len() >= 3 && (parts.len() - 1) % 2 == 0, "{line}");
+                            for pair in parts[1..].chunks(2) {
+                                assert!(pair[0].parse::<i32>().is_ok(), "{line}");
+                                assert!(!pair[1].is_empty(), "{line}");
+                            }
+                        }
+                        "LIST" => {
+                            assert_eq!(parts.len(), 2, "{line}");
+                            assert!(parts[1].parse::<usize>().is_ok(), "{line}");
+                        }
+                        other => panic!("unknown line type {other:?} in {line:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lists_have_the_right_number_of_rows() {
+        let sound = render(&view(Screen::Sound, Lang::En));
+        assert!(sound.contains(&format!("\nLIST|{}\n", MODES)));
+        let eq = render(&view(Screen::Equalizer, Lang::En));
+        assert!(eq.contains(&format!("\nLIST|{}\n", BANDS)));
+    }
+
+    #[test]
+    fn the_player_reaches_the_sound_screen() {
+        for lang in [Lang::Ru, Lang::En] {
+            let text = render(&view(Screen::Player, lang));
+            assert!(text.contains(&format!("{}|", ID_SOUND)));
+            assert!(text.contains(&format!("H|{}|", ID_MUSIC)));
+        }
+    }
+
+    #[test]
+    fn mode_rows_mark_the_chosen_mode() {
+        assert_eq!(mode_row_text(0, SoundMode::Gaming, Lang::En), "> Gaming - Symphonia");
+        assert_eq!(mode_row_text(1, SoundMode::Gaming, Lang::En), "  Professional - ULTRA HD");
+        assert_eq!(mode_row_text(0, SoundMode::Professional, Lang::Ru), "  Игровой - Symphonia");
+        assert_eq!(mode_row_text(1, SoundMode::Professional, Lang::Ru), "> Профессиональный - ULTRA HD");
+        assert_eq!(mode_of(0), SoundMode::Gaming);
+        assert_eq!(mode_of(1), SoundMode::Professional);
+    }
+
+    #[test]
+    fn equalizer_rows_line_up() {
+        assert_eq!(eq_row_text(0, 0, false, Lang::En), "   31 Hz    0 dB");
+        assert_eq!(eq_row_text(2, 3, true, Lang::En), "> 125 Hz   +3 dB");
+        assert_eq!(eq_row_text(5, -12, false, Lang::En), "   1 kHz  -12 dB");
+        assert_eq!(eq_row_text(9, 12, true, Lang::Ru), "> 16 кГц  +12 дБ");
+        // every row is as wide as every other (monospace font)
+        let widths: Vec<usize> = (0..BANDS)
+            .flat_map(|b| [-12i8, 0, 7].map(move |g| eq_row_text(b, g, b == 3, Lang::En).chars().count()))
+            .collect();
+        assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
+    }
 }

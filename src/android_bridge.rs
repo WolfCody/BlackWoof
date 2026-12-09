@@ -22,8 +22,9 @@ use jni::objects::{GlobalRef, JClass, JString, JValue};
 use jni::sys::{jint, jstring, JNI_ERR, JNI_VERSION_1_6};
 use jni::{JNIEnv, JavaVM};
 
-use crate::aaudio::AAudioSink;
-use crate::audio_engine::{Engine, Sink};
+use crate::aaudio::{AAudioDevice, AAudioSink};
+use crate::ultra::UltraSink;
+use crate::audio_engine::{Engine, Sink, SoundMode};
 use crate::guard::silence_panics;
 use crate::playback_controller::{Controller, Followup, Platform};
 
@@ -45,7 +46,14 @@ static CONTROLLER: OnceLock<Controller> = OnceLock::new();
 
 fn controller() -> &'static Controller {
     CONTROLLER.get_or_init(|| {
-        let engine = Engine::new(Arc::new(|| -> Box<dyn Sink> { Box::new(AAudioSink::new()) }));
+        // Gaming: blocking writes into a shared stream. Professional: ULTRA HD, an exclusive
+        // stream fed from a ring by a data callback (see ultra.rs).
+        let engine = Engine::new(Arc::new(|mode| -> Box<dyn Sink> {
+            match mode {
+                SoundMode::Gaming => Box::new(AAudioSink::new()),
+                SoundMode::Professional => Box::new(UltraSink::new(AAudioDevice::new())),
+            }
+        }));
         engine.set_observer(Arc::new(|state, error| {
             if let Some(Followup::Advance) = controller().on_engine_event(state, error) {
                 // Starting the next track joins the thread that is calling: use another one.
