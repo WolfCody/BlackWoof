@@ -741,6 +741,7 @@ mod tests {
     #[test]
     fn presets_are_selectable_and_manual_edits_are_reported_as_custom() {
         let (c, _) = controller(1_000);
+        c.click(ID_LANG); // This test asserts the English labels.
         c.click(ID_SOUND);
         c.click(ID_EQ);
         c.click(ID_EQ_PRESETS);
@@ -804,7 +805,7 @@ mod tests {
         c.click(ID_EQ);
         assert!(c.screen().contains("K|library"));
         c.click(ID_EQ_PRESETS);
-        assert!(c.screen().contains("EQUALIZER PRESETS"));
+        assert!(c.screen().contains("ПРЕСЕТЫ ЭКВАЛАЙЗЕРА"));
         c.click(ID_BACK);
         assert!(c.screen().contains("LIST|10"), "back from presets lands on Equalizer");
         c.click(ID_BACK);
