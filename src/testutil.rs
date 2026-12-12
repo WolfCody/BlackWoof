@@ -132,7 +132,7 @@ fn crc16(data: &[u8]) -> u16 {
 }
 
 /// A FLAC file in memory with "verbatim" subframes (the samples stored as they are; no
-/// prediction). Only 16 and 24 bits, independent channels, fixed 4096-frame blocks. The point
+/// prediction). Supports 16, 24 and 32 bits, independent channels, fixed 4096-frame blocks. The point
 /// is not compression but a file whose exact content is known, with correct CRCs, so that a
 /// test can tell whether the decoder returns every bit.
 pub fn flac_verbatim_bytes(rate: u32, channels: u16, bits: u32, frames: u32) -> Vec<u8> {

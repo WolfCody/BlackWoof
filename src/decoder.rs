@@ -577,6 +577,7 @@ mod tests {
         };
         let _g = lock_fd();
         let mut checked = 0;
+        let mut checked_32_bit = false;
         let mut paths: Vec<_> = std::fs::read_dir(&dir)
             .expect("reference directory")
             .filter_map(|e| e.ok())
@@ -588,6 +589,11 @@ mod tests {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
             let reference = std::fs::read(path.with_extension("s32le")).expect("reference file");
             let mut dec = Decoder::open(File::open(&path).expect("open")).expect("decoder");
+            let is_32_bit = name.starts_with("random32_");
+            if is_32_bit {
+                assert_eq!(dec.info().bits_per_sample, Some(32), "{name}: must be real 32-bit FLAC");
+                checked_32_bit = true;
+            }
             let (samples, err) = drain(&mut dec);
             assert!(err.is_none(), "{name}: decode error {err:?}");
             assert_eq!(samples.len() * 4, reference.len(), "{name}: length differs");
@@ -600,5 +606,6 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "no .flac files in {dir:?}");
+        assert!(checked_32_bit, "the independent 32-bit FLAC reference was not checked");
     }
 }
