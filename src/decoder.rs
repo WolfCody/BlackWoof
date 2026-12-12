@@ -1,10 +1,9 @@
 //! Symphonia-based decoder. It takes ownership of the open file (so the descriptor is
-//! closed when the decoder is dropped, whatever the path) and produces interleaved f32 PCM.
+//! closed when the decoder is dropped, whatever the path) and produces interleaved f64 PCM.
 //!
-//! Why f32: a 32-bit float holds every 16-bit and 24-bit integer PCM sample exactly (24-bit
-//! significand). The same is not true for full-resolution 32-bit PCM; this path preserves at
-//! most 24 meaningful bits. The conversion is a division by a power of two, which is exact.
-//! Nothing here dithers, resamples or scales.
+//! Why f64: binary64 has 53 bits of significand precision, enough to represent every signed
+//! 32-bit integer PCM value exactly after normalization by a power of two. The decoder does not
+//! dither, resample or apply gain.
 //!
 //! Failures are `Result` values. Damaged packets are skipped; only
 //! `MAX_CONSECUTIVE_ERRORS` bad packets in a row end the track with `Corrupt`.
@@ -54,7 +53,7 @@ pub struct Decoder {
     track_id: u32,
     info: StreamInfo,
     /// Last decoded packet (interleaved).
-    scratch: Vec<f32>,
+    scratch: Vec<f64>,
     /// `scratch` holds a packet nobody has taken yet (the one decoded by `open`).
     scratch_ready: bool,
     ended: bool,
@@ -156,7 +155,7 @@ impl Decoder {
     /// `Ok(true)`: more data may follow. `Ok(false)`: end of stream (`out` may still have
     /// received samples in this call). `Err`: fatal error (`out` keeps what was decoded
     /// before it, and the caller should play that first).
-    pub fn read(&mut self, out: &mut Vec<f32>, target_frames: usize) -> Result<bool, Error> {
+    pub fn read(&mut self, out: &mut Vec<f64>, target_frames: usize) -> Result<bool, Error> {
         let target = target_frames.saturating_mul(self.info.channels as usize);
         let start = out.len();
         if self.scratch_ready {
@@ -287,7 +286,7 @@ mod tests {
     };
 
     /// Reads a decoder to the end. Fails the test if it never terminates.
-    fn drain(dec: &mut Decoder) -> (Vec<f32>, Option<Error>) {
+    fn drain(dec: &mut Decoder) -> (Vec<f64>, Option<Error>) {
         let mut all = Vec::new();
         let mut buf = Vec::new();
         for _ in 0..100_000 {
@@ -304,19 +303,19 @@ mod tests {
     }
 
     /// 16-bit ramp: every sample must come back exactly, not "within one step".
-    fn check_ramp(samples: &[f32], channels: usize) {
+    fn check_ramp(samples: &[f64], channels: usize) {
         for (i, s) in samples.iter().enumerate() {
-            let want = f32::from(wav_sample((i / channels) as u32, (i % channels) as u16)) / 32_768.0;
+            let want = f64::from(wav_sample((i / channels) as u32, (i % channels) as u16)) / 32_768.0;
             assert_eq!(*s, want, "sample {i}");
         }
     }
 
     /// Every sample equals the known integer divided by 2^(bits-1), with no rounding at all.
-    fn check_exact(samples: &[f32], bits: u32, channels: usize) {
-        let scale = f64::from(1u32 << (bits - 1));
+    fn check_exact(samples: &[f64], bits: u32, channels: usize) {
+        let scale = (1u64 << (bits - 1)) as f64;
         for (i, s) in samples.iter().enumerate() {
             let want = pcm_value(bits, (i / channels) as u32, (i % channels) as u16);
-            assert_eq!(f64::from(*s) * scale, f64::from(want), "sample {i}: not bit-exact");
+            assert_eq!(*s * scale, f64::from(want), "sample {i}: not bit-exact");
         }
     }
 
@@ -386,6 +385,20 @@ mod tests {
         assert!(err.is_none(), "unexpected error {err:?}");
         assert_eq!(samples.len(), 10_000 * 2);
         check_exact(&samples, 16, 2);
+    }
+
+    #[test]
+    fn flac_32_bit_keeps_every_bit() {
+        let _g = lock_fd();
+        let mut dec =
+            Decoder::open(open_temp(&flac_verbatim_bytes(96_000, 2, 32, 10_000))).expect("open");
+        assert_eq!(dec.info().sample_rate, 96_000);
+        assert_eq!(dec.info().channels, 2);
+        assert_eq!(dec.info().bits_per_sample, Some(32));
+        let (samples, err) = drain(&mut dec);
+        assert!(err.is_none(), "unexpected error {err:?}");
+        assert_eq!(samples.len(), 10_000 * 2);
+        check_exact(&samples, 32, 2);
     }
 
     #[test]
