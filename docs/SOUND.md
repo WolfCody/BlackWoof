@@ -77,6 +77,8 @@ What is checked automatically (`cargo test --lib`):
   writer in the tests produces files of known content with correct CRCs);
 - through the engine, 24-bit/96 kHz and full 32-bit FLAC reach the output sink bit for bit
   with the EQ bypassed and unity gain;
+- through the Professional ring and I32 callback, 32-bit samples including the least significant
+  bits are written unchanged when the exclusive source-rate format is granted;
 - in CI, real ffmpeg-encoded FLAC (16 and 24 bit, 44.1/96/192 kHz; full-scale noise and
   predictable tones) decodes to the same samples, bit for bit, as ffmpeg's own decoder;
 - equalizer off or flat leaves samples untouched (bit-exact); with a boost, a full-scale tone

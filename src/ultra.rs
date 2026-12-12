@@ -1369,6 +1369,35 @@ mod tests {
     }
 
     #[test]
+    fn a_32_bit_source_survives_the_ultra_ring_and_i32_callback() {
+        let dev = FakeDevice::usb_dac();
+        let captured = Arc::clone(&dev.captured);
+        let mut sink = UltraSink::new(dev);
+        let input = StreamInfo {
+            sample_rate: 96_000,
+            channels: 2,
+            bits_per_sample: Some(32),
+        };
+        sink.open(input).expect("open full-resolution I32 stream");
+        assert!(sink.transport_is_bit_perfect());
+        assert_eq!(sink.granted().unwrap().format, OutFormat::I32);
+        sink.start().expect("start");
+
+        let source = [i32::MIN, i32::MAX, -1, 0, 1, 0x1234_5678, -0x0123_4567, 1];
+        let data: Vec<f64> = (0..4_096 * 2)
+            .map(|i| f64::from(source[i % source.len()]) / 2_147_483_648.0)
+            .collect();
+        write_all(&mut sink, &data, 2);
+        sink.drain(&|| false);
+        sink.close();
+
+        let output = captured.lock().unwrap();
+        assert_eq!(output.format, Some(OutFormat::I32));
+        assert_eq!(output.samples.len(), data.len(), "no frames lost or added");
+        assert_eq!(output.samples, data, "all 32 source bits survive the ring and callback");
+    }
+
+    #[test]
     fn the_engine_never_gets_further_ahead_than_the_fill_target() {
         let dev = FakeDevice::usb_dac(); // never started in this test: nothing is consumed
         let mut sink = UltraSink::new(dev);
