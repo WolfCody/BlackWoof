@@ -12,7 +12,7 @@
 //!   `LIST|n`                   a list of n rows; row i is asked with the item call
 
 use crate::audio_engine::SoundMode;
-use crate::equalizer::{EqSettings, BANDS, FREQS_HZ};
+use crate::equalizer::{EqPreset, EqSettings, BANDS, FREQS_HZ};
 use crate::error::ErrorKind;
 use crate::playlist::{Repeat, Track};
 
@@ -34,6 +34,7 @@ pub const ID_EQ_DOWN1: i32 = 15;
 pub const ID_EQ_UP1: i32 = 16;
 pub const ID_EQ_UP3: i32 = 17;
 pub const ID_EQ_RESET: i32 = 18;
+pub const ID_EQ_PRESETS: i32 = 19;
 /// List row `i` is reported as `ID_ITEM_BASE + i`.
 pub const ID_ITEM_BASE: i32 = 1000;
 
@@ -49,6 +50,7 @@ pub enum Screen {
     Library,
     Sound,
     Equalizer,
+    EqPresets,
 }
 
 /// The one-line message under the controls.
@@ -185,6 +187,52 @@ pub fn eq_row_text(band: usize, gain: i8, chosen: bool, lang: Lang) -> String {
     )
 }
 
+/// Number of built-in profiles shown in the lightweight preset picker.
+pub const EQ_PRESETS: usize = EqPreset::ALL.len();
+
+pub fn preset_name(preset: EqPreset, lang: Lang) -> &'static str {
+    match (preset, lang) {
+        (EqPreset::Flat, Lang::Ru) => "Плоский",
+        (EqPreset::BassBoost, Lang::Ru) => "Усиление баса",
+        (EqPreset::Pop, Lang::Ru) => "Поп",
+        (EqPreset::Rock, Lang::Ru) => "Рок",
+        (EqPreset::Electronic, Lang::Ru) => "Электроника",
+        (EqPreset::Classical, Lang::Ru) => "Классика",
+        (EqPreset::Jazz, Lang::Ru) => "Джаз",
+        (EqPreset::Vocal, Lang::Ru) => "Вокал",
+        (EqPreset::Acoustic, Lang::Ru) => "Акустика",
+        (EqPreset::Podcast, Lang::Ru) => "Речь",
+        (EqPreset::Flat, Lang::En) => "Flat",
+        (EqPreset::BassBoost, Lang::En) => "Bass boost",
+        (EqPreset::Pop, Lang::En) => "Pop",
+        (EqPreset::Rock, Lang::En) => "Rock",
+        (EqPreset::Electronic, Lang::En) => "Electronic",
+        (EqPreset::Classical, Lang::En) => "Classical",
+        (EqPreset::Jazz, Lang::En) => "Jazz",
+        (EqPreset::Vocal, Lang::En) => "Vocal",
+        (EqPreset::Acoustic, Lang::En) => "Acoustic",
+        (EqPreset::Podcast, Lang::En) => "Podcast",
+    }
+}
+
+pub fn active_preset_text(settings: EqSettings, lang: Lang) -> String {
+    match EqPreset::from_settings(settings) {
+        Some(preset) => preset_name(preset, lang).to_string(),
+        None => pick(lang, "Пользовательский", "Custom").to_string(),
+    }
+}
+
+pub fn preset_row_text(index: usize, active: Option<EqPreset>, lang: Lang) -> String {
+    match EqPreset::from_index(index) {
+        Some(preset) => format!(
+            "{} {}",
+            if active == Some(preset) { ">" } else { " " },
+            preset_name(preset, lang)
+        ),
+        None => String::new(),
+    }
+}
+
 pub fn render(v: &View) -> String {
     let lang = v.lang;
     let mut out = String::new();
@@ -300,9 +348,31 @@ pub fn render(v: &View) -> String {
                 pick(lang, "[ НАЗАД ]", "[ BACK ]")
             ));
         }
+        Screen::EqPresets => {
+            line(format!("T|{}", pick(lang, "ПРЕСЕТЫ ЭКВАЛАЙЗЕРА", "EQUALIZER PRESETS")));
+            line(format!("T|{} {}", pick(lang, "Текущий:", "Current:"), active_preset_text(v.eq, lang)));
+            line(format!("T|{}", RULE));
+            line(format!("LIST|{}", EQ_PRESETS));
+            line(format!("T|{}", RULE));
+            line(format!(
+                "B|{}|{}",
+                ID_BACK,
+                pick(lang, "[ НАЗАД ]", "[ BACK ]")
+            ));
+        }
         Screen::Equalizer => {
             line(format!("T|{}", pick(lang, "ЭКВАЛАЙЗЕР", "EQUALIZER")));
             line(format!("T|{}", RULE));
+            line(format!(
+                "T|{} {}",
+                pick(lang, "Профиль:", "Preset:"),
+                active_preset_text(v.eq, lang)
+            ));
+            line(format!(
+                "B|{}|{}",
+                ID_EQ_PRESETS,
+                pick(lang, "[ ПРЕСЕТЫ ]", "[ PRESETS ]")
+            ));
             line(format!(
                 "B|{}|{} {}",
                 ID_EQ_TOGGLE,
@@ -358,7 +428,7 @@ mod tests {
     /// Activity. Every screen, both languages, every line must be well formed.
     #[test]
     fn every_screen_is_well_formed_for_the_java_renderer() {
-        for screen in [Screen::Player, Screen::Library, Screen::Sound, Screen::Equalizer] {
+        for screen in [Screen::Player, Screen::Library, Screen::Sound, Screen::Equalizer, Screen::EqPresets] {
             for lang in [Lang::Ru, Lang::En] {
                 let text = render(&view(screen, lang));
                 let mut lines = text.lines();
@@ -399,6 +469,9 @@ mod tests {
         assert!(sound.contains(&format!("\nLIST|{}\n", MODES)));
         let eq = render(&view(Screen::Equalizer, Lang::En));
         assert!(eq.contains(&format!("\nLIST|{}\n", BANDS)));
+        assert!(eq.contains(&format!("B|{}|[ PRESETS ]", ID_EQ_PRESETS)));
+        let presets = render(&view(Screen::EqPresets, Lang::En));
+        assert!(presets.contains(&format!("\nLIST|{}\n", EQ_PRESETS)));
     }
 
     #[test]
@@ -418,6 +491,18 @@ mod tests {
         assert_eq!(mode_row_text(1, SoundMode::Professional, Lang::Ru), "> Профессиональный - ULTRA HD");
         assert_eq!(mode_of(0), SoundMode::Gaming);
         assert_eq!(mode_of(1), SoundMode::Professional);
+    }
+
+    #[test]
+    fn preset_names_and_active_marker_are_localized() {
+        assert_eq!(preset_row_text(0, Some(EqPreset::Flat), Lang::En), "> Flat");
+        assert_eq!(preset_row_text(3, Some(EqPreset::Rock), Lang::En), "> Rock");
+        assert_eq!(preset_row_text(9, Some(EqPreset::Rock), Lang::Ru), "  Речь");
+        assert_eq!(active_preset_text(EqSettings::FLAT, Lang::En), "Flat");
+        assert_eq!(
+            active_preset_text(EqSettings { enabled: true, gains: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] }, Lang::En),
+            "Custom"
+        );
     }
 
     #[test]

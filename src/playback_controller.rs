@@ -9,16 +9,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::audio_engine::{Engine, State};
-use crate::equalizer::BANDS;
+use crate::equalizer::{EqPreset, BANDS};
 use crate::error::ErrorKind;
 use crate::fd::take_fd;
 use crate::media_session;
 use crate::playlist::{Playlist, Track};
 use crate::storage::{self, Last};
 use crate::ui::{
-    self, Lang, Note, Screen, View, ID_BACK, ID_EQ, ID_EQ_DOWN1, ID_EQ_DOWN3, ID_EQ_RESET,
-    ID_EQ_TOGGLE, ID_EQ_UP1, ID_EQ_UP3, ID_ITEM_BASE, ID_LANG, ID_MUSIC, ID_NEXT, ID_PLAY_PAUSE,
-    ID_PREV, ID_RED, ID_REFRESH, ID_REPEAT, ID_SHUFFLE, ID_SOUND, MODES,
+    self, Lang, Note, Screen, View, ID_BACK, ID_EQ, ID_EQ_DOWN1, ID_EQ_DOWN3, ID_EQ_PRESETS,
+    ID_EQ_RESET, ID_EQ_TOGGLE, ID_EQ_UP1, ID_EQ_UP3, ID_ITEM_BASE, ID_LANG, ID_MUSIC, ID_NEXT,
+    ID_PLAY_PAUSE, ID_PREV, ID_RED, ID_REFRESH, ID_REPEAT, ID_SHUFFLE, ID_SOUND, EQ_PRESETS, MODES,
 };
 
 /// Effects returned to Java: things only an Activity or Service can do.
@@ -156,12 +156,14 @@ impl Controller {
                 ID_MUSIC | ID_REFRESH => out.effects = self.open_library(&mut core),
                 ID_BACK => {
                     core.screen = match core.screen {
+                        Screen::EqPresets => Screen::Equalizer,
                         Screen::Equalizer => Screen::Sound,
                         _ => Screen::Player,
                     }
                 }
                 ID_SOUND => core.screen = Screen::Sound,
                 ID_EQ => core.screen = Screen::Equalizer,
+                ID_EQ_PRESETS => core.screen = Screen::EqPresets,
                 ID_EQ_TOGGLE => self.engine.eq().toggle(),
                 ID_EQ_DOWN3 => self.engine.eq().adjust(core.eq_sel, -3),
                 ID_EQ_DOWN1 => self.engine.eq().adjust(core.eq_sel, -1),
@@ -179,6 +181,12 @@ impl Controller {
                     let row = (i - ID_ITEM_BASE) as usize;
                     match core.screen {
                         Screen::Equalizer => core.eq_sel = row.min(BANDS - 1),
+                        Screen::EqPresets => {
+                            if let Some(preset) = EqPreset::from_index(row) {
+                                self.engine.eq().apply_preset(preset);
+                            }
+                            core.screen = Screen::Equalizer;
+                        }
                         Screen::Sound => out = self.choose_mode(&mut core, row),
                         _ => out.start = Self::select(&mut core, row),
                     }
@@ -416,6 +424,13 @@ impl Controller {
                 let gain = self.engine.eq().get().gains[index];
                 ui::eq_row_text(index, gain, index == core.eq_sel, core.lang)
             }
+            Screen::EqPresets if index < EQ_PRESETS => {
+                ui::preset_row_text(
+                    index,
+                    EqPreset::from_settings(self.engine.eq().get()),
+                    core.lang,
+                )
+            }
             Screen::Player | Screen::Library => match core.playlist.track(index) {
                 Some(track) => ui::item_text(track, core.lang),
                 None => String::new(),
@@ -432,6 +447,7 @@ impl Controller {
         match core.screen {
             Screen::Sound => MODES,
             Screen::Equalizer => BANDS,
+            Screen::EqPresets => EQ_PRESETS,
             Screen::Player | Screen::Library => core.playlist.len(),
         }
     }
@@ -723,6 +739,34 @@ mod tests {
     }
 
     #[test]
+    fn presets_are_selectable_and_manual_edits_are_reported_as_custom() {
+        let (c, _) = controller(1_000);
+        c.click(ID_LANG); // This test asserts the English labels.
+        c.click(ID_SOUND);
+        c.click(ID_EQ);
+        c.click(ID_EQ_PRESETS);
+        assert_eq!(c.item_count(), EQ_PRESETS);
+        assert_eq!(c.item(0), "> Flat");
+        assert!(c.item(3).starts_with("  "), "{}", c.item(3));
+
+        c.click(ID_ITEM_BASE + EqPreset::Rock as i32);
+        let settings = c.engine().eq().get();
+        assert!(settings.enabled);
+        assert_eq!(settings.gains, EqPreset::Rock.gains());
+        assert_eq!(c.item_count(), BANDS, "selecting a profile returns to the band editor");
+        assert!(c.screen().contains("Preset: Rock"));
+
+        c.click(ID_EQ_UP1);
+        assert!(c.screen().contains("Preset: Custom"));
+
+        c.click(ID_EQ_PRESETS);
+        c.click(ID_ITEM_BASE + EqPreset::Flat as i32);
+        assert_eq!(c.engine().eq().get(), crate::equalizer::EqSettings::FLAT);
+        assert!(c.screen().contains("Preset: Flat"));
+        c.shutdown();
+    }
+
+    #[test]
     fn the_equalizer_buttons_act_on_the_chosen_band() {
         let (c, _) = controller(1_000);
         c.click(ID_SOUND);
@@ -760,6 +804,10 @@ mod tests {
         c.click(ID_SOUND);
         c.click(ID_EQ);
         assert!(c.screen().contains("K|library"));
+        c.click(ID_EQ_PRESETS);
+        assert!(c.screen().contains("ПРЕСЕТЫ ЭКВАЛАЙЗЕРА"));
+        c.click(ID_BACK);
+        assert!(c.screen().contains("LIST|10"), "back from presets lands on Equalizer");
         c.click(ID_BACK);
         assert!(c.screen().contains("LIST|2"), "back from the equalizer lands on Sound");
         c.click(ID_BACK);

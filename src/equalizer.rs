@@ -46,6 +46,68 @@ impl EqSettings {
     pub const FLAT: EqSettings = EqSettings { enabled: false, gains: [0; BANDS] };
 }
 
+/// Conservative, octave-spaced profiles for common listening preferences.
+/// Flat is deliberately disabled so the untouched path remains bit-exact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EqPreset {
+    Flat,
+    BassBoost,
+    Pop,
+    Rock,
+    Electronic,
+    Classical,
+    Jazz,
+    Vocal,
+    Acoustic,
+    Podcast,
+}
+
+impl EqPreset {
+    pub const ALL: [EqPreset; 10] = [
+        Self::Flat,
+        Self::BassBoost,
+        Self::Pop,
+        Self::Rock,
+        Self::Electronic,
+        Self::Classical,
+        Self::Jazz,
+        Self::Vocal,
+        Self::Acoustic,
+        Self::Podcast,
+    ];
+
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
+
+    pub const fn gains(self) -> [i8; BANDS] {
+        match self {
+            Self::Flat => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            Self::BassBoost => [5, 4, 3, 1, 0, 0, 0, 1, 1, 1],
+            Self::Pop => [-1, 0, 2, 3, 1, -1, 1, 2, 2, 1],
+            Self::Rock => [4, 3, 1, -1, -1, 1, 3, 4, 3, 2],
+            Self::Electronic => [4, 3, 1, 0, -2, 0, 1, 2, 3, 3],
+            Self::Classical => [0, 0, 0, 0, 0, 0, -1, 1, 2, 2],
+            Self::Jazz => [2, 2, 1, 1, -1, -1, 0, 1, 2, 2],
+            Self::Vocal => [-3, -2, 0, 2, 4, 4, 2, 1, 0, -1],
+            Self::Acoustic => [2, 2, 1, 0, 1, 2, 2, 1, 1, 2],
+            Self::Podcast => [-4, -3, -1, 2, 4, 4, 2, 1, -2, -4],
+        }
+    }
+
+    pub const fn enabled(self) -> bool {
+        !matches!(self, Self::Flat)
+    }
+
+    /// Returns the matching named profile, or None when the user has edited a band manually.
+    pub fn from_settings(settings: EqSettings) -> Option<Self> {
+        Self::ALL.into_iter().find(|preset| {
+            settings.gains == preset.gains() && settings.enabled == preset.enabled()
+        })
+    }
+}
+
 /// The shared settings. All methods are quick; the lock is never held while calling out.
 pub struct EqControl {
     version: AtomicU32,
@@ -95,6 +157,23 @@ impl EqControl {
             s.enabled = true;
         }
         self.changed();
+    }
+
+    /// Applies a named profile atomically. Manual edits after this are shown as Custom.
+    pub fn apply_preset(&self, preset: EqPreset) {
+        let next = EqSettings { enabled: preset.enabled(), gains: preset.gains() };
+        let changed = {
+            let mut current = self.lock();
+            if *current == next {
+                false
+            } else {
+                *current = next;
+                true
+            }
+        };
+        if changed {
+            self.changed();
+        }
     }
 
     /// Every band back to 0 dB. The on/off switch stays as it is.
@@ -480,6 +559,33 @@ mod tests {
         c.reset();
         assert_eq!(c.get().gains, [0; BANDS]);
         assert!(c.get().enabled, "reset keeps the switch");
+    }
+
+    #[test]
+    fn all_named_presets_stay_within_the_supported_gain_range() {
+        assert_eq!(EqPreset::ALL.len(), 10);
+        for preset in EqPreset::ALL {
+            for gain in preset.gains() {
+                assert!((MIN_GAIN_DB..=MAX_GAIN_DB).contains(&gain), "{preset:?}: {gain}");
+            }
+        }
+        assert!(!EqPreset::Flat.enabled());
+        assert!(EqPreset::Rock.enabled());
+    }
+
+    #[test]
+    fn applying_a_preset_is_atomic_and_manual_edits_become_custom() {
+        let control = EqControl::new();
+        control.apply_preset(EqPreset::Rock);
+        assert_eq!(control.get(), EqSettings { enabled: true, gains: EqPreset::Rock.gains() });
+        assert_eq!(EqPreset::from_settings(control.get()), Some(EqPreset::Rock));
+
+        control.adjust(5, 1);
+        assert_eq!(EqPreset::from_settings(control.get()), None);
+
+        control.apply_preset(EqPreset::Flat);
+        assert_eq!(control.get(), EqSettings::FLAT);
+        assert_eq!(EqPreset::from_settings(control.get()), Some(EqPreset::Flat));
     }
 
     #[test]
