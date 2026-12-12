@@ -160,8 +160,8 @@ fn mode_help(mode: SoundMode, lang: Lang) -> &'static str {
         ),
         SoundMode::Professional => pick(
             lang,
-            "ULTRA: приоритет частоте исходника, эксклюзивному и 24-битному выводу; иначе sinc-ресэмплинг. 32-bit пока ограничен точностью f32. MD5 FLAC.",
-            "ULTRA: prefers source-rate exclusive output and 24-bit precision; otherwise sinc resampling. 32-bit is currently limited by f32 precision. FLAC MD5.",
+            "ULTRA: f64 тракт для 16/24/32-bit PCM; I32 exclusive на частоте исходника — условие bit-perfect. DSP должен быть выключен. MD5 FLAC.",
+            "ULTRA: f64 path for 16/24/32-bit PCM; source-rate exclusive I32 is required for bit-perfect. DSP must be off. FLAC MD5.",
         ),
     }
 }

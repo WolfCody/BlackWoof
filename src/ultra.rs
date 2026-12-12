@@ -3,13 +3,14 @@
 //!
 //! `aaudio.rs` only opens streams and forwards the real-time callback. Here is the rest:
 //!
-//! * `ring`: a lock-free ring of f32 between the engine thread (the producer: it decodes, runs
-//!   the equalizer and the volume factor) and the audio callback (the consumer).
+//! * `ring`: a lock-free ring of f64 between the engine thread (decoder, equalizer, gain) and
+//!   the audio callback. Full signed 32-bit PCM precision survives until the final PCM write.
 //! * `Feeder::fill_*`: the whole job of the audio callback. Take samples from the ring, write
 //!   them in the format of the stream, write silence when the ring is empty. No allocation, no
 //!   lock, no system call, no logging.
-//! * `negotiate`: which stream to open. First the file's own sample rate in exclusive mode (the
-//!   only way to be bit-perfect); otherwise the device's own rate, and then `Resample` converts.
+//! * `negotiate`: try the source rate and exclusive mode first. Bit-perfect transport also
+//!   requires enough output precision; otherwise resampling or a narrower format is playback,
+//!   not bit-perfect.
 //! * `Resample`: rubato's windowed-sinc resampler (256 taps, BlackmanHarris2, f64), used only
 //!   when the device's rate differs from the file's.
 //! * `UltraSink`: the `Sink` that joins them over a `Device` (the Android stream, or a fake one
@@ -18,9 +19,9 @@
 //! The engine decodes ahead by `FILL_MS` only: an equalizer or volume change is heard that long
 //! after it is made, and the position that is saved on pause accounts for it (`queued_frames`).
 //!
-//! 16- and 24-bit audio is carried exactly (f32 holds 24 bits). A stream that takes integers
-//! gets the samples left-aligned in its word (`n << 8` for 24 bit in 32), which is what a DAC
-//! expects; 32-bit FLAC keeps 24 bits of precision (the limit of f32, and of every DAC).
+//! 16-, 24- and 32-bit integer PCM remains exact in the f64 signal path when DSP is bypassed.
+//! I32 output preserves all 32 source bits; I24 and I16 are explicit down-conversions, while
+//! F32 carries at most 24 significant bits. The actual output format is checked after opening.
 
 use std::os::raw::c_void;
 use std::slice;
@@ -34,7 +35,7 @@ use rubato::{
     WindowFunction,
 };
 
-use crate::audio_engine::{f32_to_i16, Sink};
+use crate::audio_engine::{f64_to_i16, Sink};
 use crate::decoder::{StreamInfo, MAX_RATE};
 use crate::error::{Error, ErrorKind};
 
@@ -84,26 +85,26 @@ impl OutFormat {
     }
 }
 
-// ---- conversions: f32 (-1.0..1.0) to the stream's format --------------------------------
+// ---- conversions: f64 (-1.0..1.0) to the stream's format --------------------------------
 
 /// Left-aligned in 32 bits. Exact for 16- and 24-bit audio; +1.0 saturates to the maximum.
-pub fn to_i32(dst: &mut [i32], src: &[f32]) {
+pub fn to_i32(dst: &mut [i32], src: &[f64]) {
     for (d, s) in dst.iter_mut().zip(src) {
-        *d = (*s * 2_147_483_648.0) as i32;
+        *d = (*s * 2_147_483_648.0).round() as i32;
     }
 }
 
 /// Packed 24 bits, little endian. `dst` holds three bytes per sample.
-pub fn to_i24(dst: &mut [u8], src: &[f32]) {
+pub fn to_i24(dst: &mut [u8], src: &[f64]) {
     for (d, s) in dst.chunks_exact_mut(3).zip(src) {
         let v = ((*s * 8_388_608.0).round() as i32).clamp(-8_388_608, 8_388_607);
         d.copy_from_slice(&v.to_le_bytes()[..3]);
     }
 }
 
-pub fn to_i16(dst: &mut [i16], src: &[f32]) {
+pub fn to_i16(dst: &mut [i16], src: &[f64]) {
     for (d, s) in dst.iter_mut().zip(src) {
-        *d = f32_to_i16(*s);
+        *d = f64_to_i16(*s);
     }
 }
 
@@ -111,17 +112,17 @@ pub fn to_i16(dst: &mut [i16], src: &[f32]) {
 
 /// The engine's end of the ring.
 pub struct Pipe {
-    producer: Producer<f32>,
+    producer: Producer<f64>,
     capacity: usize,
     channels: usize,
 }
 
 /// The audio callback's end of the ring. Lives inside the callback while a stream runs.
 pub struct Feeder {
-    consumer: Consumer<f32>,
+    consumer: Consumer<f64>,
     format: OutFormat,
     channels: usize,
-    scratch: Vec<f32>,
+    scratch: Vec<f64>,
 }
 
 /// A ring for `capacity_frames` frames of `channels` samples.
@@ -142,7 +143,7 @@ impl Pipe {
 
     /// Pushes whole frames from `src` while the ring holds less than `limit` samples. Returns
     /// the number of samples taken (a multiple of the channel count, possibly 0).
-    pub fn push(&mut self, src: &[f32], limit: usize) -> usize {
+    pub fn push(&mut self, src: &[f64], limit: usize) -> usize {
         let room = limit.saturating_sub(self.level());
         let n = room.min(src.len());
         let n = n - n % self.channels;
@@ -171,7 +172,7 @@ impl Feeder {
     }
 
     /// Calls `emit(offset, samples)` for consecutive pieces covering `total` samples.
-    fn pieces(&mut self, total: usize, mut emit: impl FnMut(usize, &[f32])) {
+    fn pieces(&mut self, total: usize, mut emit: impl FnMut(usize, &[f64])) {
         let mut done = 0;
         while done < total {
             let n = (total - done).min(self.scratch.len());
@@ -186,7 +187,11 @@ impl Feeder {
             out.fill(0.0);
             return;
         }
-        self.pieces(out.len(), |at, src| out[at..at + src.len()].copy_from_slice(src));
+        self.pieces(out.len(), |at, src| {
+            for (dst, &sample) in out[at..at + src.len()].iter_mut().zip(src) {
+                *dst = sample as f32;
+            }
+        });
     }
 
     pub fn fill_i32(&mut self, out: &mut [i32]) {
@@ -256,13 +261,13 @@ pub struct Granted {
 
 /// True only when source values can reach AAudio unchanged at the callback input.
 /// This does not promise that downstream Android/DAC hardware adds no processing.
-/// The decoder currently uses f32, so full 32-bit source precision is not bit-perfect.
+/// The Professional decoder and processing chain use f64, so all signed 32-bit PCM fits.
 pub fn transport_is_bit_perfect(input: StreamInfo, output: Granted) -> bool {
     let Some(source_bits) = input.bits_per_sample else {
         return false;
     };
     source_bits > 0
-        && source_bits <= 24
+        && source_bits <= 32
         && source_bits <= output.format.precision_bits()
         && output.exclusive
         && output.rate == input.sample_rate
@@ -396,9 +401,9 @@ impl Resample {
     }
 
     /// Converts `input` (interleaved, whole frames) and appends the result to `out`.
-    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) -> Result<(), Error> {
+    pub fn process(&mut self, input: &[f64], out: &mut Vec<f64>) -> Result<(), Error> {
         self.total_in += (input.len() / self.channels) as u64;
-        self.pending.extend(input.iter().map(|&s| f64::from(s)));
+        self.pending.extend_from_slice(input);
         while self.pending.len() >= RESAMPLE_CHUNK * self.channels {
             self.run_chunk(out, None)?;
         }
@@ -407,7 +412,7 @@ impl Resample {
 
     /// Appends the rest: the unprocessed input and the filter's tail, up to exactly the number
     /// of frames the whole input is worth.
-    pub fn flush(&mut self, out: &mut Vec<f32>) -> Result<(), Error> {
+    pub fn flush(&mut self, out: &mut Vec<f64>) -> Result<(), Error> {
         // Whole frames the input is worth, rounded up: exact integer arithmetic.
         let expected = (self.total_in * self.rate_out).div_ceil(self.rate_in);
         let mut rounds = 0;
@@ -423,7 +428,7 @@ impl Resample {
         Ok(())
     }
 
-    fn run_chunk(&mut self, out: &mut Vec<f32>, limit: Option<u64>) -> Result<(), Error> {
+    fn run_chunk(&mut self, out: &mut Vec<f64>, limit: Option<u64>) -> Result<(), Error> {
         let ch = self.channels;
         let need = self.inner.input_frames_next();
         let frames_max = self.out64.len() / ch;
@@ -442,7 +447,7 @@ impl Resample {
         if let Some(limit) = limit {
             frames = frames.min(limit.saturating_sub(self.total_out) as usize);
         }
-        out.extend(self.out64[dropped * ch..(dropped + frames) * ch].iter().map(|&v| v as f32));
+        out.extend_from_slice(&self.out64[dropped * ch..(dropped + frames) * ch]);
         self.total_out += frames as u64;
         Ok(())
     }
@@ -456,7 +461,7 @@ struct Open {
     input: StreamInfo,
     resample: Option<Resample>,
     /// Converted audio (at the device's rate) the ring had no room for yet.
-    pending: Vec<f32>,
+    pending: Vec<f64>,
     pending_at: usize,
     running: bool,
 }
@@ -569,7 +574,7 @@ impl<D: Device> Sink for UltraSink<D> {
         }
     }
 
-    fn write(&mut self, samples: &[f32]) -> Result<usize, Error> {
+    fn write(&mut self, samples: &[f64]) -> Result<usize, Error> {
         if self.dev.failed() {
             return Err(Error::new(ErrorKind::OutputWrite));
         }
@@ -691,8 +696,8 @@ mod tests {
 
     /// Values in (0, 1] that are exact in f32, i16, i24 and i32, and never zero (zero marks
     /// the silence the callback writes when the ring is empty).
-    fn pattern(n: usize) -> Vec<f32> {
-        (0..n).map(|i| ((i % 8000) + 1) as f32 / 8192.0).collect()
+    fn pattern(n: usize) -> Vec<f64> {
+        (0..n).map(|i| ((i % 8000) + 1) as f64 / 8192.0).collect()
     }
 
     // -- conversions --
@@ -700,7 +705,7 @@ mod tests {
     #[test]
     fn conversions_are_exact_for_24_bit_audio() {
         let values: Vec<i32> = vec![0, 1, -1, 8_388_607, -8_388_608, 123_456, -654_321, 4_194_304];
-        let f: Vec<f32> = values.iter().map(|&v| v as f32 / 8_388_608.0).collect();
+        let f: Vec<f64> = values.iter().map(|&v| v as f64 / 8_388_608.0).collect();
 
         let mut i32s = vec![0i32; f.len()];
         to_i32(&mut i32s, &f);
@@ -717,8 +722,17 @@ mod tests {
     }
 
     #[test]
+    fn signed_32_bit_pcm_roundtrips_through_i32_without_losing_low_bits() {
+        let values = [i32::MIN, i32::MAX, -1, 0, 1, 0x1234_5678, -0x1234_567];
+        let normalized: Vec<f64> = values.iter().map(|&v| f64::from(v) / 2_147_483_648.0).collect();
+        let mut restored = vec![0i32; values.len()];
+        to_i32(&mut restored, &normalized);
+        assert_eq!(restored, values);
+    }
+
+    #[test]
     fn full_scale_saturates_instead_of_wrapping() {
-        let f = [1.0f32, -1.0, 2.5, -2.5];
+        let f = [1.0f64, -1.0, 2.5, -2.5];
         let mut i32s = [0i32; 4];
         to_i32(&mut i32s, &f);
         assert_eq!(i32s, [i32::MAX, i32::MIN, i32::MAX, i32::MIN]);
@@ -757,7 +771,7 @@ mod tests {
         let mut out = vec![0i16; frames * 2];
         feeder.fill_i16(&mut out);
         for (got, want) in out.iter().zip(&data) {
-            assert_eq!(f32::from(*got), want * 32768.0);
+            assert_eq!(f64::from(*got), want * 32768.0);
         }
     }
 
@@ -776,7 +790,8 @@ mod tests {
             match format {
                 OutFormat::F32 => {
                     let got: Vec<f32> = raw[..n * 8].chunks_exact(4).map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])).collect();
-                    assert_eq!(got, data);
+                    let expected: Vec<f32> = data.iter().map(|&v| v as f32).collect();
+                    assert_eq!(got, expected);
                 }
                 OutFormat::I32 => {
                     let got: Vec<f64> = raw[..n * 8].chunks_exact(4).map(|b| f64::from(i32::from_ne_bytes([b[0], b[1], b[2], b[3]])) / 2_147_483_648.0).collect();
@@ -1105,10 +1120,11 @@ mod tests {
 
         let thirty_two = StreamInfo { bits_per_sample: Some(32), ..source };
         let i32 = Granted { rate: 96_000, format: OutFormat::I32, exclusive: true };
-        assert!(
-            !transport_is_bit_perfect(thirty_two, i32),
-            "decoder f32 cannot preserve 32-bit PCM"
-        );
+        assert!(transport_is_bit_perfect(thirty_two, i32));
+        let f32_output = Granted { format: OutFormat::F32, ..i32 };
+        assert!(!transport_is_bit_perfect(thirty_two, f32_output));
+        let i24_output = Granted { format: OutFormat::I24, ..i32 };
+        assert!(!transport_is_bit_perfect(thirty_two, i24_output));
         let unknown = StreamInfo { bits_per_sample: None, ..source };
         assert!(
             !transport_is_bit_perfect(unknown, i32),
@@ -1178,10 +1194,10 @@ mod tests {
 
     // -- resampling --
 
-    fn sine(freq: f64, rate: f64, frames: usize, channels: usize) -> Vec<f32> {
+    fn sine(freq: f64, rate: f64, frames: usize, channels: usize) -> Vec<f64> {
         (0..frames)
             .flat_map(|n| {
-                let v = (0.5 * (2.0 * PI * freq * n as f64 / rate).sin()) as f32;
+                let v = 0.5 * (2.0 * PI * freq * n as f64 / rate).sin();
                 std::iter::repeat(v).take(channels)
             })
             .collect()
@@ -1191,13 +1207,13 @@ mod tests {
     /// ignoring `edge` frames at both ends. Returns the fitted amplitude and what is left over
     /// (distortion, noise, aliasing, imaging) in dB relative to full scale. Unlike a sample by
     /// sample comparison it does not care about a sub-sample time shift, which nobody hears.
-    fn fit_sine(x: &[f32], channels: usize, freq: f64, rate: f64, edge: usize) -> (f64, f64) {
+    fn fit_sine(x: &[f64], channels: usize, freq: f64, rate: f64, edge: usize) -> (f64, f64) {
         let n = x.len() / channels;
         let w = 2.0 * PI * freq / rate;
         let (mut cc, mut ss, mut cs, mut xc, mut xs) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for i in edge..n - edge {
             let (c, s) = ((w * i as f64).cos(), (w * i as f64).sin());
-            let v = f64::from(x[i * channels]);
+            let v = x[i * channels];
             cc += c * c;
             ss += s * s;
             cs += c * s;
@@ -1210,7 +1226,7 @@ mod tests {
         let mut sum = 0.0;
         for i in edge..n - edge {
             let fit = a * (w * i as f64).cos() + b * (w * i as f64).sin();
-            let d = f64::from(x[i * channels]) - fit;
+            let d = x[i * channels] - fit;
             sum += d * d;
         }
         let count = (n - 2 * edge) as f64;
@@ -1260,7 +1276,7 @@ mod tests {
         let mut out = Vec::new();
         r.process(&input, &mut out).unwrap();
         r.flush(&mut out).unwrap();
-        let peak = out[2 * 2_000..out.len() - 2 * 2_000].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let peak = out[2 * 2_000..out.len() - 2 * 2_000].iter().fold(0.0f64, |m, v| m.max(v.abs()));
         assert!(peak < 0.0001, "alias at {:.1} dB", 20.0 * f64::from(peak).log10());
     }
 
@@ -1269,15 +1285,15 @@ mod tests {
         let frames = 20_000;
         let mut input = Vec::with_capacity(frames * 2);
         for n in 0..frames {
-            input.push((0.5 * (2.0 * PI * 440.0 * n as f64 / 44_100.0).sin()) as f32);
+            input.push(0.5 * (2.0 * PI * 440.0 * n as f64 / 44_100.0).sin());
             input.push(0.0);
         }
         let mut r = Resample::new(44_100, 48_000, 2).unwrap();
         let mut out = Vec::new();
         r.process(&input, &mut out).unwrap();
         r.flush(&mut out).unwrap();
-        let right_peak = out.iter().skip(1).step_by(2).fold(0.0f32, |m, v| m.max(v.abs()));
-        let left_peak = out.iter().step_by(2).fold(0.0f32, |m, v| m.max(v.abs()));
+        let right_peak = out.iter().skip(1).step_by(2).fold(0.0f64, |m, v| m.max(v.abs()));
+        let left_peak = out.iter().step_by(2).fold(0.0f64, |m, v| m.max(v.abs()));
         assert!(right_peak < 1e-9, "silent channel stays silent: {right_peak}");
         assert!(left_peak > 0.49 && left_peak < 0.51, "{left_peak}");
     }
@@ -1286,7 +1302,7 @@ mod tests {
     fn an_impulse_comes_out_where_it_went_in() {
         // The filter delay is removed. Input frame 4410 of 44.1 kHz is exactly output frame 4800
         // of 48 kHz (both are 0.1 s); the click must come out there, to within a frame.
-        let mut input = vec![0f32; 20_000];
+        let mut input = vec![0f64; 20_000];
         input[4_410] = 1.0;
         let mut r = Resample::new(44_100, 48_000, 1).unwrap();
         let mut out = Vec::new();
@@ -1295,7 +1311,7 @@ mod tests {
         let (at, peak) = out
             .iter()
             .enumerate()
-            .fold((0, 0.0f32), |m, (i, v)| if v.abs() > m.1 { (i, v.abs()) } else { m });
+            .fold((0, 0.0f64), |m, (i, v)| if v.abs() > m.1 { (i, v.abs()) } else { m });
         assert!((at as i64 - 4_800).abs() <= 1, "peak at {at}, expected 4800");
         assert!(peak > 0.7, "{peak}");
         // and nothing rings before it: a linear-phase filter would pre-ring a little, but the
@@ -1307,7 +1323,7 @@ mod tests {
 
     /// Writes `data` the way the engine does: until all of it is taken, sleeping when the sink
     /// takes nothing.
-    fn write_all(sink: &mut dyn Sink, data: &[f32], channels: usize) {
+    fn write_all(sink: &mut dyn Sink, data: &[f64], channels: usize) {
         let mut at = 0;
         let started = Instant::now();
         while at < data.len() {
@@ -1400,7 +1416,7 @@ mod tests {
         sink.close();
         let c = captured.lock().unwrap();
         assert_eq!(c.format, Some(OutFormat::I16));
-        let got: Vec<f32> = c.samples.iter().map(|&v| v as f32).collect();
+        let got: Vec<f64> = c.samples.clone();
         assert_eq!(got.len(), 48_000 * 2, "one second at 48 kHz, both channels");
         // 16-bit device: quantisation noise sits around -100 dB
         let (amplitude, residual) = fit_sine(&got, 2, 1_000.0, 48_000.0, 1_000);

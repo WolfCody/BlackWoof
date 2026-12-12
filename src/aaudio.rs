@@ -20,7 +20,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::audio_engine::{f32_to_i16, Sink};
+use crate::audio_engine::{f64_to_i16, Sink};
 use crate::decoder::StreamInfo;
 use crate::error::{Error, ErrorKind};
 use crate::ultra::{Device, Feeder, Granted, OutFormat, Request};
@@ -129,6 +129,8 @@ pub struct AAudioSink {
     /// The stream takes 16-bit integers (the fallback); `write` converts into `pcm`.
     int16: bool,
     pcm: Vec<i16>,
+    /// Gaming's shared float stream is an intentional f64 -> f32 format conversion.
+    float_pcm: Vec<f32>,
 }
 
 impl AAudioSink {
@@ -139,6 +141,7 @@ impl AAudioSink {
             started: false,
             int16: false,
             pcm: Vec::new(),
+            float_pcm: Vec::new(),
         }
     }
 }
@@ -236,7 +239,7 @@ impl Sink for AAudioSink {
         Ok(())
     }
 
-    fn write(&mut self, samples: &[f32]) -> Result<usize, Error> {
+    fn write(&mut self, samples: &[f64]) -> Result<usize, Error> {
         if self.stream.is_null() || self.channels == 0 {
             return Err(Error::new(ErrorKind::OutputWrite));
         }
@@ -247,13 +250,15 @@ impl Sink for AAudioSink {
         let used = frames as usize * self.channels;
         let data: *const c_void = if self.int16 {
             self.pcm.clear();
-            self.pcm.extend(samples[..used].iter().map(|&s| f32_to_i16(s)));
+            self.pcm.extend(samples[..used].iter().map(|&s| f64_to_i16(s)));
             self.pcm.as_ptr() as *const c_void
         } else {
-            samples.as_ptr() as *const c_void
+            self.float_pcm.clear();
+            self.float_pcm.extend(samples[..used].iter().map(|&s| s as f32));
+            self.float_pcm.as_ptr() as *const c_void
         };
         // SAFETY: `data` points at `frames * channels` values in the format the stream was
-        // opened with (f32 from `samples`, or i16 from `pcm`); both outlive the call.
+        // opened with (f32 from `float_pcm`, or i16 from `pcm`); both outlive the call.
         let written = unsafe { AAudioStream_write(self.stream, data, frames, WRITE_TIMEOUT_NS) };
         if written < 0 {
             Err(Error::new(ErrorKind::OutputWrite))

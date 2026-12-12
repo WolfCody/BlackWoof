@@ -57,17 +57,19 @@ volume change unless the system ducks.
 
 ### Bit exactness
 
-Symphonia reports source precision in `StreamInfo`. The decoder currently emits interleaved
-f32: division by a power of two is exact for 16- and 24-bit integer PCM, but binary32 cannot
-preserve the low bits of full-resolution 32-bit PCM. A 32-bit FLAC therefore plays through
-the current 24-bit-precision path and is never classified as bit-perfect.
+Symphonia reports source precision in `StreamInfo`. The decoder converts integer PCM to
+interleaved f64. Symphonia's S32-to-f64 conversion normalizes by 2^31; binary64 has enough
+significand precision to represent every signed 32-bit source value exactly. The Professional
+path keeps f64 through the equalizer (which is a true bypass when Flat/off), optional sinc
+resampler and lock-free ring, then writes I32/I24/I16 or F32 as actually granted. Full 32-bit
+preservation therefore requires an exclusive same-rate I32 output and no active DSP.
 
 The callback supports float, signed 32-bit, packed signed 24-bit and signed 16-bit output.
-The representation is checked against the source precision: f32 has 24 significant bits,
-I32 has 32, I24 has 24 and I16 has 16. A 24-bit source on an I16-only path is still playable,
-but it is not bit-perfect. This avoids silently calling a down-converted stream bit-perfect.
-Samples written to I32 are left-aligned (`n << 8` for 24-bit source data). The accepted
-sample-rate ceiling is raised from 192 kHz to 384 kHz.
+The actual representation is checked against source precision: f32 has 24 significant bits,
+I32 has 32, I24 has 24 and I16 has 16. A narrower device fallback remains playable but is not
+classified as bit-perfect. I32 output preserves source integers exactly when the upstream f64
+path is unmodified; I24/I16 are explicit reductions in precision. The accepted sample-rate
+ceiling is raised from 192 kHz to 384 kHz.
 
 What is checked automatically (`cargo test --lib`):
 
