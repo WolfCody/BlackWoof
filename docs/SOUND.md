@@ -49,7 +49,7 @@ Gaming:        file -> Symphonia -> f32 -> [equalizer] -> [ducking] -> AAudio sh
                                                                       POWER_SAVING, file's rate
 Professional:  file -> Symphonia (+ MD5 check) -> f32 -> [equalizer] -> [ducking]
                     -> [rubato, only if the device's rate differs]
-                    -> ring (about 0.5 s) -> data callback -> AAudio exclusive, integer
+                    -> ring (about 0.5 s) -> data callback -> AAudio exclusive, granted PCM format
 ```
 
 Nothing else is in the path: no dither, no limiter, no resampling in Gaming mode, no
@@ -57,12 +57,17 @@ volume change unless the system ducks.
 
 ### Bit exactness
 
-Symphonia hands 16- and 24-bit FLAC/WAV samples as left-justified 32-bit integers; the
-conversion to f32 is a division by a power of two, which is exact for up to 24 bits. The
-old path converted to 16-bit integers and silently dropped the low 8 bits of 24-bit audio.
-Outputs that take integers get the samples left-aligned in their word (`n << 8` for 24 bit
-in 32), which is what a DAC expects. 32-bit FLAC keeps 24 bits (the limit of f32 and of
-every DAC). The accepted sample-rate ceiling is raised from 192 kHz to 384 kHz.
+Symphonia reports source precision in `StreamInfo`. The decoder currently emits interleaved
+f32: division by a power of two is exact for 16- and 24-bit integer PCM, but binary32 cannot
+preserve the low bits of full-resolution 32-bit PCM. A 32-bit FLAC therefore plays through
+the current 24-bit-precision path and is never classified as bit-perfect.
+
+The callback supports float, signed 32-bit, packed signed 24-bit and signed 16-bit output.
+The representation is checked against the source precision: f32 has 24 significant bits,
+I32 has 32, I24 has 24 and I16 has 16. A 24-bit source on an I16-only path is still playable,
+but it is not bit-perfect. This avoids silently calling a down-converted stream bit-perfect.
+Samples written to I32 are left-aligned (`n << 8` for 24-bit source data). The accepted
+sample-rate ceiling is raised from 192 kHz to 384 kHz.
 
 What is checked automatically (`cargo test --lib`):
 
@@ -77,8 +82,11 @@ What is checked automatically (`cargo test --lib`):
 ### Professional: how the stream is chosen
 
 1. The file's own sample rate, exclusive mode, formats in the order 32-bit integer
-   (Android 12+), float, whatever the device prefers. Only an exclusive stream that really
-   runs at the file's rate is kept: that is the bit-perfect case (typically a USB DAC).
+   (Android 12+), float, packed 24-bit integer, and whatever the device prefers. The granted
+   stream's actual format, rate and sharing mode are read back from AAudio. The transport is
+   classified as bit-perfect only when source precision is known and at most 24 bits (the
+   decoder's current limit), the output format can carry that precision, and the stream is
+   exclusive at the source rate. An I16 fallback for a 24-bit file is explicitly not bit-perfect.
 2. Otherwise the device's own rate: an exclusive stream if there is one, else shared. If its
    rate differs from the file's, rubato resamples (windowed sinc, 256 taps, BlackmanHarris2,
    cubic interpolation over 256 sub-positions, f64 inside). The resampler is not created when
@@ -92,6 +100,12 @@ buffer and writes silence when the ring is empty. It does not allocate, lock, ca
 Java or log; a panic inside it is caught and costs one buffer of silence. A broken stream
 (device unplugged) raises a flag from AAudio's error callback; the engine sees it on its next
 write and reopens the output, which runs the negotiation again.
+
+The transport classification covers only samples delivered to the AAudio callback. It does
+not certify Android's audio HAL, firmware, DAC, amplifier or analog output, and it does not
+include EQ or system ducking. End-to-end bit-perfect playback additionally requires a
+flat/bypassed EQ, unity software gain and hardware that does not post-process audio. The app
+cannot verify the final analog chain from AAudio alone.
 
 At the end of a FLAC track, the decoder compares the audio with the MD5 stored in the file.
 A mismatch is reported after the track has played to its end (`ErrorKind::Corrupt`); files

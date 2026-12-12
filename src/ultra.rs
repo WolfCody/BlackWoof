@@ -65,6 +65,16 @@ pub enum OutFormat {
 }
 
 impl OutFormat {
+    /// Number of meaningful PCM bits the output representation can carry.
+    pub fn precision_bits(self) -> u32 {
+        match self {
+            OutFormat::F32 => 24, // binary32 has 24 bits of significand precision
+            OutFormat::I32 => 32,
+            OutFormat::I24 => 24,
+            OutFormat::I16 => 16,
+        }
+    }
+
     pub fn bytes(self) -> usize {
         match self {
             OutFormat::F32 | OutFormat::I32 => 4,
@@ -244,6 +254,20 @@ pub struct Granted {
     pub exclusive: bool,
 }
 
+/// True only when source values can reach AAudio unchanged at the callback input.
+/// This does not promise that downstream Android/DAC hardware adds no processing.
+/// The decoder currently uses f32, so full 32-bit source precision is not bit-perfect.
+pub fn transport_is_bit_perfect(input: StreamInfo, output: Granted) -> bool {
+    let Some(source_bits) = input.bits_per_sample else {
+        return false;
+    };
+    source_bits > 0
+        && source_bits <= 24
+        && source_bits <= output.format.precision_bits()
+        && output.exclusive
+        && output.rate == input.sample_rate
+}
+
 /// An output stream with a data callback fed from a ring. The Android implementation is in
 /// `aaudio.rs`; the tests use a fake.
 pub trait Device {
@@ -264,14 +288,20 @@ pub trait Device {
     fn close(&mut self);
 }
 
-/// Formats to ask for, in order: 32-bit integer (Android 12 and later), float, and finally
-/// "whatever the device prefers" (it may be 24 bit packed or 16 bit; the feeder handles all).
-const FORMATS: [Option<OutFormat>; 3] = [Some(OutFormat::I32), Some(OutFormat::F32), None];
+/// Formats to ask for, in order: 32-bit integer, float, packed 24-bit integer, and finally
+/// "whatever the device prefers" (the feeder also handles a 16-bit fallback).
+const FORMATS: [Option<OutFormat>; 4] = [
+    Some(OutFormat::I32),
+    Some(OutFormat::F32),
+    Some(OutFormat::I24),
+    None,
+];
 
 /// Opens the best stream available for a file at `file_rate`.
 ///
-/// 1. The file's own rate, exclusive. Only an exclusive stream that really runs at that rate
-///    is bit-perfect; a stream the system would resample or mix is dropped.
+/// 1. The file's own rate, exclusive. It is only a bit-perfect transport candidate; after
+///    opening, source and granted format precision are checked separately. A stream that the
+///    system would resample or mix is dropped.
 /// 2. The device's own rate: an exclusive stream if the device has one, else a shared one. If
 ///    that rate differs from the file's, the caller resamples; this is the only case where
 ///    rubato is engaged.
@@ -472,6 +502,14 @@ impl<D: Device> UltraSink<D> {
     /// What the stream was granted (None before `open`).
     pub fn granted(&self) -> Option<Granted> {
         self.open.as_ref().map(|o| o.granted)
+    }
+
+    /// Whether source precision/rate survive unchanged up to the AAudio callback input.
+    /// EQ, volume ducking and post-AAudio hardware processing are separate conditions.
+    pub fn transport_is_bit_perfect(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|o| transport_is_bit_perfect(o.input, o.granted))
     }
 }
 
@@ -1015,7 +1053,7 @@ mod tests {
     }
 
     fn stereo(rate: u32) -> StreamInfo {
-        StreamInfo { sample_rate: rate, channels: 2 }
+        StreamInfo { sample_rate: rate, channels: 2, bits_per_sample: Some(24) }
     }
 
     // -- negotiation --
@@ -1027,9 +1065,64 @@ mod tests {
         dev.attach(feeder);
         let g = negotiate(96_000, 2, &mut dev).expect("opens");
         assert_eq!(g, Granted { rate: 96_000, format: OutFormat::I32, exclusive: true });
+        assert!(transport_is_bit_perfect(stereo(96_000), g));
         assert_eq!(dev.attempts.len(), 1, "no second guess needed");
         assert_eq!(dev.attempts[0].rate, Some(96_000));
         assert!(dev.attempts[0].exclusive);
+    }
+
+    #[test]
+    fn a_packed_24_bit_only_dac_is_explicitly_requested() {
+        let mut dev = FakeDevice::new(vec![96_000], 96_000, OutFormat::I24, false, true, false);
+        let (_pipe, feeder) = ring(100, 2);
+        dev.attach(feeder);
+        let granted = negotiate(96_000, 2, &mut dev).expect("opens packed 24-bit output");
+        assert_eq!(granted.format, OutFormat::I24);
+        assert!(granted.exclusive);
+        assert!(transport_is_bit_perfect(stereo(96_000), granted));
+        assert_eq!(
+            dev.attempts.iter().map(|r| r.format).collect::<Vec<_>>(),
+            vec![Some(OutFormat::I32), Some(OutFormat::F32), Some(OutFormat::I24)],
+        );
+    }
+
+    #[test]
+    fn bit_perfect_transport_requires_known_supported_source_and_output_precision() {
+        let source = stereo(96_000);
+        for (format, expected) in [
+            (OutFormat::I32, true),
+            (OutFormat::F32, true),
+            (OutFormat::I24, true),
+            (OutFormat::I16, false),
+        ] {
+            let output = Granted { rate: 96_000, format, exclusive: true };
+            assert_eq!(transport_is_bit_perfect(source, output), expected, "{format:?}");
+        }
+
+        let sixteen = StreamInfo { bits_per_sample: Some(16), ..source };
+        let i16 = Granted { rate: 96_000, format: OutFormat::I16, exclusive: true };
+        assert!(transport_is_bit_perfect(sixteen, i16));
+
+        let thirty_two = StreamInfo { bits_per_sample: Some(32), ..source };
+        let i32 = Granted { rate: 96_000, format: OutFormat::I32, exclusive: true };
+        assert!(
+            !transport_is_bit_perfect(thirty_two, i32),
+            "decoder f32 cannot preserve 32-bit PCM"
+        );
+        let unknown = StreamInfo { bits_per_sample: None, ..source };
+        assert!(
+            !transport_is_bit_perfect(unknown, i32),
+            "unknown source precision is never claimed"
+        );
+
+        assert!(!transport_is_bit_perfect(
+            source,
+            Granted { rate: 48_000, format: OutFormat::I32, exclusive: true },
+        ), "resampling changes the sample values");
+        assert!(!transport_is_bit_perfect(
+            source,
+            Granted { rate: 96_000, format: OutFormat::I32, exclusive: false },
+        ), "shared mode may mix or resample");
     }
 
     #[test]
@@ -1234,6 +1327,7 @@ mod tests {
         let mut sink = UltraSink::new(dev);
         sink.open(stereo(96_000)).expect("open");
         assert_eq!(sink.granted().unwrap().rate, 96_000);
+        assert!(sink.transport_is_bit_perfect());
         sink.start().expect("start");
         let data = pattern(96_000 * 2); // one second: more than the 0.5 s ring target
         write_all(&mut sink, &data, 2);
@@ -1294,6 +1388,7 @@ mod tests {
         let captured = Arc::clone(&dev.captured);
         let mut sink = UltraSink::new(dev);
         sink.open(stereo(44_100)).expect("open");
+        assert!(!sink.transport_is_bit_perfect());
         let g = sink.granted().unwrap();
         assert_eq!(g.rate, 48_000);
         sink.start().unwrap();
@@ -1410,7 +1505,11 @@ mod tests {
         let dev = FakeDevice::usb_dac();
         let captured = Arc::clone(&dev.captured);
         let mut sink = UltraSink::new(dev);
-        sink.open(StreamInfo { sample_rate: 48_000, channels: 1 }).expect("open");
+        sink.open(StreamInfo {
+            sample_rate: 48_000,
+            channels: 1,
+            bits_per_sample: Some(24),
+        }).expect("open");
         sink.start().unwrap();
         let data = pattern(10_000);
         write_all(&mut sink, &data, 1);

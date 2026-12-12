@@ -742,7 +742,14 @@ mod tests {
         {
             let r = lock(&rec);
             assert_eq!(r.frames, 44_100);
-            assert_eq!(r.opens, vec![StreamInfo { sample_rate: 44_100, channels: 2 }]);
+            assert_eq!(
+                r.opens,
+                vec![StreamInfo {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    bits_per_sample: Some(16),
+                }]
+            );
             assert_eq!(r.starts, 1);
             assert!(r.drained);
             assert!(r.closes >= 1);
@@ -995,7 +1002,7 @@ mod tests {
         assert_eq!(wait_final(&e, 20), (State::Ended, None));
         e.shutdown();
         let r = lock(&rec);
-        assert_eq!(r.opens, vec![StreamInfo { sample_rate: 96_000, channels: 2 }]);
+        assert_eq!(r.opens, vec![StreamInfo { sample_rate: 96_000, channels: 2, bits_per_sample: Some(24) }]);
         assert_eq!(r.samples.len(), 20_000 * 2);
         for (i, s) in r.samples.iter().enumerate() {
             let want = pcm_value(24, (i / 2) as u32, (i % 2) as u16);
