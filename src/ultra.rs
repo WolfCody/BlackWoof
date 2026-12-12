@@ -841,7 +841,7 @@ mod tests {
             while next <= TOTAL {
                 chunk.clear();
                 let end = (next + 1000).min(TOTAL + 1);
-                chunk.extend((next..end).map(|i| ((i % 8000) + 1) as f32));
+                chunk.extend((next..end).map(|i| ((i % 8000) + 1) as f64));
                 let mut at = 0;
                 while at < chunk.len() {
                     let taken = pipe.push(&chunk[at..], usize::MAX);
