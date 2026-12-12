@@ -1016,6 +1016,25 @@ mod tests {
     }
 
     #[test]
+    fn a_32_bit_flac_reaches_the_output_sink_with_every_bit() {
+        use crate::testutil::{flac_verbatim_bytes, pcm_value};
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { record: true, ..Cfg::default() });
+        e.set_mode(SoundMode::Professional);
+        e.play(open_temp(&flac_verbatim_bytes(96_000, 2, 32, 20_000))).expect("play");
+        assert_eq!(wait_final(&e, 20), (State::Ended, None));
+        e.shutdown();
+        let r = lock(&rec);
+        assert_eq!(r.opens[0].bits_per_sample, Some(32));
+        assert_eq!(r.samples.len(), 20_000 * 2);
+        for (i, sample) in r.samples.iter().enumerate() {
+            let want = pcm_value(32, (i / 2) as u32, (i % 2) as u16);
+            assert_eq!(*sample * 2_147_483_648.0, f64::from(want), "sample {i}: lost source bit");
+        }
+    }
+
+    #[test]
     fn a_flat_equalizer_changes_nothing() {
         let _g = lock_fd();
         let rec = Arc::new(Mutex::new(Rec::default()));

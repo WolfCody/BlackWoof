@@ -694,8 +694,8 @@ mod tests {
     use std::thread::JoinHandle;
     use std::time::Instant;
 
-    /// Values in (0, 1] that are exact in f32, i16, i24 and i32, and never zero (zero marks
-    /// the silence the callback writes when the ring is empty).
+    /// Deterministic nonzero samples; powers-of-two denominators make target PCM values exact
+    /// where the selected output format can represent them.
     fn pattern(n: usize) -> Vec<f64> {
         (0..n).map(|i| ((i % 8000) + 1) as f64 / 8192.0).collect()
     }
@@ -731,6 +731,18 @@ mod tests {
     }
 
     #[test]
+    fn raw_i32_callback_preserves_every_signed_32_bit_sample() {
+        let source = [i32::MIN, i32::MAX, -1, 0, 1, 0x1234_5678, -0x0123_4567, 1];
+        let data: Vec<f64> = source.iter().map(|&v| f64::from(v) / 2_147_483_648.0).collect();
+        let (mut pipe, mut feeder) = ring(source.len(), 1);
+        feeder.configure(OutFormat::I32, 1);
+        assert_eq!(pipe.push(&data, data.len()), data.len());
+        let mut out = vec![0i32; source.len()];
+        feeder.fill_i32(&mut out);
+        assert_eq!(out.as_slice(), &source);
+    }
+
+    #[test]
     fn full_scale_saturates_instead_of_wrapping() {
         let f = [1.0f64, -1.0, 2.5, -2.5];
         let mut i32s = [0i32; 4];
@@ -755,7 +767,8 @@ mod tests {
         assert_eq!(pipe.push(&data, 200), 6);
         let mut out = [9.0f32; 10]; // five frames asked for
         feeder.fill_f32(&mut out);
-        assert_eq!(&out[..6], &data[..]);
+        let expected: Vec<f32> = data.iter().map(|&sample| sample as f32).collect();
+        assert_eq!(&out[..6], &expected[..]);
         assert_eq!(&out[6..], &[0.0; 4]);
         // an odd number of samples is never pushed: whole frames only
         assert_eq!(pipe.push(&[0.5, 0.5, 0.5], 200), 2);
