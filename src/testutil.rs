@@ -59,11 +59,12 @@ pub fn open_temp(bytes: &[u8]) -> File {
     file
 }
 
-/// Deterministic full-range test value for a bit depth (16 or 24): the extremes first, then
-/// pseudo-random values that make every bit toggle.
+/// Deterministic full-range test value for 16-, 24- or 32-bit PCM: extremes first, then
+/// pseudo-random values that make every source bit toggle.
 pub fn pcm_value(bits: u32, frame: u32, channel: u16) -> i32 {
-    let max = (1i32 << (bits - 1)) - 1;
-    let min = -(1i32 << (bits - 1));
+    assert!(matches!(bits, 16 | 24 | 32));
+    let max = ((1i64 << (bits - 1)) - 1) as i32;
+    let min = (-(1i64 << (bits - 1))) as i32;
     match frame {
         0 => 0,
         1 => max,
@@ -79,7 +80,7 @@ pub fn pcm_value(bits: u32, frame: u32, channel: u16) -> i32 {
             x = x.wrapping_mul(0x297A_2D39);
             x ^= x >> 15;
             // The low `bits` bits, sign-extended.
-            ((x << (32 - bits)) as i32) >> (32 - bits)
+            if bits == 32 { x as i32 } else { ((x << (32 - bits)) as i32) >> (32 - bits) }
         }
     }
 }
@@ -131,7 +132,7 @@ fn crc16(data: &[u8]) -> u16 {
 }
 
 /// A FLAC file in memory with "verbatim" subframes (the samples stored as they are; no
-/// prediction). Only 16 and 24 bits, independent channels, fixed 4096-frame blocks. The point
+/// prediction). Supports 16, 24 and 32 bits, independent channels, fixed 4096-frame blocks. The point
 /// is not compression but a file whose exact content is known, with correct CRCs, so that a
 /// test can tell whether the decoder returns every bit.
 pub fn flac_verbatim_bytes(rate: u32, channels: u16, bits: u32, frames: u32) -> Vec<u8> {
@@ -160,7 +161,7 @@ pub fn flac_verbatim_with_md5(
     frames: u32,
     md5: [u8; 16],
 ) -> Vec<u8> {
-    assert!(bits == 16 || bits == 24);
+    assert!(bits == 16 || bits == 24 || bits == 32);
     const BLOCK: u32 = 4096;
     let mut out = b"fLaC".to_vec();
     // STREAMINFO: the last (only) metadata block.
@@ -176,7 +177,12 @@ pub fn flac_verbatim_with_md5(
     out.extend_from_slice(&md5);
 
     let bytes_per_sample = (bits / 8) as usize;
-    let size_code: u8 = if bits == 16 { 4 } else { 6 };
+    let size_code: u8 = match bits {
+        16 => 4,
+        24 => 6,
+        32 => 7,
+        _ => unreachable!("validated above"),
+    };
     let mut start = 0u32;
     let mut index = 0u8;
     while start < frames {

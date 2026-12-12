@@ -8,7 +8,7 @@
 //!
 //! Quality rules:
 //! * Off, or on with every band at 0 dB: the samples are not touched at all (bit-exact).
-//! * The filter maths run in f64 (state and coefficients); audio stays f32 outside.
+//! * The filter maths and Professional audio path run in f64; Flat/off remains an exact bypass.
 //! * A boost never clips: the preamp is the measured peak of the combined response, so a
 //!   full-scale tone cannot leave the +-1.0 range. Cuts alone need no preamp.
 //! * A band whose centre lies too close to the Nyquist frequency is skipped (low sample
@@ -295,7 +295,7 @@ impl Equalizer {
 
     /// Filters interleaved samples in place. Call between chunks only: it first picks up any
     /// change of the settings.
-    pub fn process(&mut self, samples: &mut [f32]) {
+    pub fn process(&mut self, samples: &mut [f64]) {
         self.refresh();
         if self.active.is_empty() {
             return;
@@ -304,7 +304,7 @@ impl Equalizer {
         let pre = self.pre;
         for frame in samples.chunks_exact_mut(channels) {
             for (ch, sample) in frame.iter_mut().enumerate() {
-                let mut x = f64::from(*sample) * pre;
+                let mut x = *sample * pre;
                 for &band in &self.active {
                     let c = &self.coefs[band];
                     let z = &mut self.state[band * channels + ch];
@@ -314,7 +314,7 @@ impl Equalizer {
                     z[1] = c.b2 * x - c.a2 * y;
                     x = y;
                 }
-                *sample = x as f32;
+                *sample = x;
             }
         }
         for z in self.state.iter_mut() {
@@ -385,13 +385,13 @@ mod tests {
         c
     }
 
-    fn sine(freq: f64, rate: f64, frames: usize, amp: f64) -> Vec<f32> {
-        (0..frames).map(|n| (amp * (2.0 * PI * freq * n as f64 / rate).sin()) as f32).collect()
+    fn sine(freq: f64, rate: f64, frames: usize, amp: f64) -> Vec<f64> {
+        (0..frames).map(|n| amp * (2.0 * PI * freq * n as f64 / rate).sin()).collect()
     }
 
     /// Peak amplitude after the first `skip` samples (lets the filter settle).
-    fn peak_after(samples: &[f32], skip: usize) -> f32 {
-        samples[skip..].iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    fn peak_after(samples: &[f64], skip: usize) -> f64 {
+        samples[skip..].iter().fold(0.0f64, |m, s| m.max(s.abs()))
     }
 
     fn db(ratio: f64) -> f64 {
@@ -486,10 +486,10 @@ mod tests {
                 let mut eq = Equalizer::new(control(true, gains), rate, 2);
                 // A deterministic pseudo-random signal in [-0.5, 0.5].
                 let mut x: u32 = 12345;
-                let mut data: Vec<f32> = (0..rate as usize / 2 * 2)
+                let mut data: Vec<f64> = (0..rate as usize / 2 * 2)
                     .map(|_| {
                         x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        (x >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                        (x >> 8) as f64 / (1u32 << 24) as f64 - 0.5
                     })
                     .collect();
                 eq.process(&mut data);
@@ -506,7 +506,7 @@ mod tests {
         let mut eq = Equalizer::new(control(true, gains), 44_100, 2);
         let tone = sine(1_000.0, 44_100.0, 8_192, 0.4);
         // Left carries the tone, right is silent.
-        let mut data: Vec<f32> = tone.iter().flat_map(|s| [*s, 0.0]).collect();
+        let mut data: Vec<f64> = tone.iter().flat_map(|s| [*s, 0.0]).collect();
         eq.process(&mut data);
         assert!(data.iter().skip(1).step_by(2).all(|s| *s == 0.0), "right channel must stay silent");
         assert!(data.iter().step_by(2).any(|s| s.abs() > 0.1));

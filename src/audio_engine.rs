@@ -3,9 +3,10 @@
 //! No logging and no counters. Control is two flags behind one mutex; while paused the
 //! thread sleeps on a condvar, so a paused or idle engine costs no CPU.
 //!
-//! Signal path, in this order and nothing else: decoder (interleaved f32, every bit of the
-//! source) -> equalizer (untouched when off or flat) -> volume factor (ducking; untouched at
-//! 1.0) -> audio output. No resampling, no dither, no limiter.
+//! Signal path: decoder (interleaved f64, exact for signed 32-bit PCM) -> equalizer
+//! (untouched when off or flat) -> volume factor (untouched at unity) -> audio output.
+//! Professional remains f64 through the ring and sinc resampler; only a device format change,
+//! active DSP, or the Gaming shared-float output changes the samples.
 //!
 //! Descriptor ownership: `Engine::play` takes the `File` by value. From that moment the
 //! playback thread (or, if the thread cannot start, the failed `spawn`) owns it, and it is
@@ -39,7 +40,7 @@ pub trait Sink {
     fn pause(&mut self) -> Result<(), Error>;
     /// Blocking write of interleaved samples (32-bit float, nominal range -1.0..=1.0).
     /// Returns the number of FRAMES accepted, which may be fewer than offered.
-    fn write(&mut self, samples: &[f32]) -> Result<usize, Error>;
+    fn write(&mut self, samples: &[f64]) -> Result<usize, Error>;
     /// Frames (of the input stream) already written to this sink that have not been played yet.
     /// Only a sink that reads ahead (a ring buffer) needs to say; the position shown and saved
     /// is the written position minus this.
@@ -52,18 +53,22 @@ pub trait Sink {
     fn close(&mut self);
 }
 
-/// 32-bit float to 16-bit integer: nearest step, clamped. Exact for samples that came from
-/// 16-bit audio (`n / 32768 * 32768` is `n`). Used only by an output that cannot take float.
+/// 32-bit float to 16-bit integer: nearest step, clamped. Kept for the Gaming output tests.
 pub fn f32_to_i16(sample: f32) -> i16 {
+    (sample * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16
+}
+
+/// Binary64 to signed 16-bit PCM. Scaling is exact for 16-bit source values.
+pub fn f64_to_i16(sample: f64) -> i16 {
     (sample * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16
 }
 
 /// Which output path a track uses. Chosen on the Sound screen; read when a track starts.
 /// * `Gaming`: the simple path. Symphonia -> AAudio in shared mode, 32-bit float. The cheapest
 ///   on battery and CPU, made for music in the background of a game. The default.
-/// * `Professional`: MAX FLAC 100 / ULTRA HD (see `ultra`). The highest fidelity the device
-///   allows: exclusive integer output, the device's own sample rate (our own resampler only if
-///   it is locked), a read-ahead ring, and the file's checksum is verified.
+/// * `Professional`: ULTRA HD (see `ultra`). The highest-precision PCM format and exclusive
+///   stream the device grants, the source rate when available (our own f64 sinc resampler only
+///   when necessary), a read-ahead ring, and optional FLAC checksum verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SoundMode {
@@ -465,7 +470,7 @@ fn play_track(
     }
     let mut sink = factory(shared.mode);
     sink.open(info)?;
-    let mut buf: Vec<f32> = Vec::with_capacity((CHUNK_FRAMES + 2048) * info.channels as usize);
+    let mut buf: Vec<f64> = Vec::with_capacity((CHUNK_FRAMES + 2048) * info.channels as usize);
     let mut eq = Equalizer::new(Arc::clone(&shared.eq), info.sample_rate, info.channels as usize);
     let mut pb = Playback { started: false, paused: false, reopen_left: MAX_REOPEN };
     let result = pump(shared, &mut dec, &mut *sink, &mut buf, &mut eq, info, &mut pb);
@@ -486,7 +491,7 @@ fn pump(
     shared: &Shared,
     dec: &mut Decoder,
     sink: &mut dyn Sink,
-    buf: &mut Vec<f32>,
+    buf: &mut Vec<f64>,
     eq: &mut Equalizer,
     info: StreamInfo,
     pb: &mut Playback,
@@ -499,7 +504,7 @@ fn pump(
         let gain = f32::from_bits(shared.gain.load(Ordering::Relaxed));
         if gain < 0.999 {
             for sample in buf.iter_mut() {
-                *sample *= gain;
+                *sample *= f64::from(gain);
             }
         }
         // Play what was decoded even if the read then ended or failed.
@@ -552,7 +557,7 @@ fn gate(
 fn write_all(
     shared: &Shared,
     sink: &mut dyn Sink,
-    samples: &[f32],
+    samples: &[f64],
     info: StreamInfo,
     pb: &mut Playback,
 ) -> Result<Flow, Error> {
@@ -628,7 +633,7 @@ mod tests {
         frames: usize,
         drained: bool,
         /// Everything written, when `Cfg::record` is set.
-        samples: Vec<f32>,
+        samples: Vec<f64>,
     }
 
     #[derive(Clone, Copy, Default)]
@@ -673,7 +678,7 @@ mod tests {
             Ok(())
         }
 
-        fn write(&mut self, samples: &[f32]) -> Result<usize, Error> {
+        fn write(&mut self, samples: &[f64]) -> Result<usize, Error> {
             self.calls += 1;
             if self.cfg.fail_all_writes || self.cfg.fail_write_call == self.calls {
                 return Err(Error::new(ErrorKind::OutputWrite));
@@ -742,7 +747,14 @@ mod tests {
         {
             let r = lock(&rec);
             assert_eq!(r.frames, 44_100);
-            assert_eq!(r.opens, vec![StreamInfo { sample_rate: 44_100, channels: 2 }]);
+            assert_eq!(
+                r.opens,
+                vec![StreamInfo {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    bits_per_sample: Some(16),
+                }]
+            );
             assert_eq!(r.starts, 1);
             assert!(r.drained);
             assert!(r.closes >= 1);
@@ -967,10 +979,10 @@ mod tests {
     }
 
     /// The 16-bit test ramp as the engine must deliver it.
-    fn ramp(frames: u32, channels: u16) -> Vec<f32> {
+    fn ramp(frames: u32, channels: u16) -> Vec<f64> {
         use crate::testutil::wav_sample;
         (0..frames)
-            .flat_map(|f| (0..channels).map(move |c| f32::from(wav_sample(f, c)) / 32_768.0))
+            .flat_map(|f| (0..channels).map(move |c| f64::from(wav_sample(f, c)) / 32_768.0))
             .collect()
     }
 
@@ -995,11 +1007,30 @@ mod tests {
         assert_eq!(wait_final(&e, 20), (State::Ended, None));
         e.shutdown();
         let r = lock(&rec);
-        assert_eq!(r.opens, vec![StreamInfo { sample_rate: 96_000, channels: 2 }]);
+        assert_eq!(r.opens, vec![StreamInfo { sample_rate: 96_000, channels: 2, bits_per_sample: Some(24) }]);
         assert_eq!(r.samples.len(), 20_000 * 2);
         for (i, s) in r.samples.iter().enumerate() {
             let want = pcm_value(24, (i / 2) as u32, (i % 2) as u16);
             assert_eq!(f64::from(*s) * 8_388_608.0, f64::from(want), "sample {i}");
+        }
+    }
+
+    #[test]
+    fn a_32_bit_flac_reaches_the_output_sink_with_every_bit() {
+        use crate::testutil::{flac_verbatim_bytes, pcm_value};
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { record: true, ..Cfg::default() });
+        e.set_mode(SoundMode::Professional);
+        e.play(open_temp(&flac_verbatim_bytes(96_000, 2, 32, 20_000))).expect("play");
+        assert_eq!(wait_final(&e, 20), (State::Ended, None));
+        e.shutdown();
+        let r = lock(&rec);
+        assert_eq!(r.opens[0].bits_per_sample, Some(32));
+        assert_eq!(r.samples.len(), 20_000 * 2);
+        for (i, sample) in r.samples.iter().enumerate() {
+            let want = pcm_value(32, (i / 2) as u32, (i % 2) as u16);
+            assert_eq!(*sample * 2_147_483_648.0, f64::from(want), "sample {i}: lost source bit");
         }
     }
 
@@ -1098,7 +1129,7 @@ mod tests {
         e.play(open_temp(&wav_bytes(44_100, 2, 4_410))).expect("play");
         assert_eq!(wait_final(&e, 20), (State::Ended, None));
         e.shutdown();
-        let half: Vec<f32> = ramp(4_410, 2).iter().map(|s| s * 0.5).collect();
+        let half: Vec<f64> = ramp(4_410, 2).iter().map(|s| s * 0.5).collect();
         assert_eq!(lock(&rec).samples, half);
     }
 

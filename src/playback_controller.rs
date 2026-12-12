@@ -694,7 +694,7 @@ mod tests {
         fn pause(&mut self) -> Result<(), Error> {
             Ok(())
         }
-        fn write(&mut self, samples: &[f32]) -> Result<usize, Error> {
+        fn write(&mut self, samples: &[f64]) -> Result<usize, Error> {
             std::thread::sleep(Duration::from_millis(8));
             Ok(samples.len() / self.channels)
         }

@@ -47,9 +47,9 @@ bit-exact bypass. Profiles remain session-only; nothing new is written to disk.
 ```
 Gaming:        file -> Symphonia -> f32 -> [equalizer] -> [ducking] -> AAudio shared, float,
                                                                       POWER_SAVING, file's rate
-Professional:  file -> Symphonia (+ MD5 check) -> f32 -> [equalizer] -> [ducking]
+Professional:  file -> Symphonia (+ MD5 check) -> f64 -> [equalizer] -> [ducking]
                     -> [rubato, only if the device's rate differs]
-                    -> ring (about 0.5 s) -> data callback -> AAudio exclusive, integer
+                    -> ring (about 0.5 s) -> data callback -> AAudio exclusive, granted PCM format
 ```
 
 Nothing else is in the path: no dither, no limiter, no resampling in Gaming mode, no
@@ -57,18 +57,28 @@ volume change unless the system ducks.
 
 ### Bit exactness
 
-Symphonia hands 16- and 24-bit FLAC/WAV samples as left-justified 32-bit integers; the
-conversion to f32 is a division by a power of two, which is exact for up to 24 bits. The
-old path converted to 16-bit integers and silently dropped the low 8 bits of 24-bit audio.
-Outputs that take integers get the samples left-aligned in their word (`n << 8` for 24 bit
-in 32), which is what a DAC expects. 32-bit FLAC keeps 24 bits (the limit of f32 and of
-every DAC). The accepted sample-rate ceiling is raised from 192 kHz to 384 kHz.
+Symphonia reports source precision in `StreamInfo`. The decoder converts integer PCM to
+interleaved f64. Symphonia's S32-to-f64 conversion normalizes by 2^31; binary64 has enough
+significand precision to represent every signed 32-bit source value exactly. The Professional
+path keeps f64 through the equalizer (which is a true bypass when Flat/off), optional sinc
+resampler and lock-free ring, then writes I32/I24/I16 or F32 as actually granted. Full 32-bit
+preservation therefore requires an exclusive same-rate I32 output and no active DSP.
+
+The callback supports float, signed 32-bit, packed signed 24-bit and signed 16-bit output.
+The actual representation is checked against source precision: f32 has 24 significant bits,
+I32 has 32, I24 has 24 and I16 has 16. A narrower device fallback remains playable but is not
+classified as bit-perfect. I32 output preserves source integers exactly when the upstream f64
+path is unmodified; I24/I16 are explicit reductions in precision. The accepted sample-rate
+ceiling is raised from 192 kHz to 384 kHz.
 
 What is checked automatically (`cargo test --lib`):
 
-- 16- and 24-bit FLAC and 24-bit WAV decode to exactly the original integers (a FLAC writer
-  in the tests produces files of known content with correct CRCs);
-- through the engine, a 24-bit/96 kHz FLAC reaches the output sink bit for bit;
+- 16-, 24- and 32-bit FLAC and 24-bit WAV decode to exactly the original integers (a FLAC
+  writer in the tests produces files of known content with correct CRCs);
+- through the engine, 24-bit/96 kHz and full 32-bit FLAC reach the output sink bit for bit
+  with the EQ bypassed and unity gain;
+- through the Professional ring and I32 callback, 32-bit samples including the least significant
+  bits are written unchanged when the exclusive source-rate format is granted;
 - in CI, real ffmpeg-encoded FLAC (16 and 24 bit, 44.1/96/192 kHz; full-scale noise and
   predictable tones) decodes to the same samples, bit for bit, as ffmpeg's own decoder;
 - equalizer off or flat leaves samples untouched (bit-exact); with a boost, a full-scale tone
@@ -77,8 +87,12 @@ What is checked automatically (`cargo test --lib`):
 ### Professional: how the stream is chosen
 
 1. The file's own sample rate, exclusive mode, formats in the order 32-bit integer
-   (Android 12+), float, whatever the device prefers. Only an exclusive stream that really
-   runs at the file's rate is kept: that is the bit-perfect case (typically a USB DAC).
+   (Android 12+), float, packed 24-bit integer, and whatever the device prefers. The granted
+   stream's actual format, rate and sharing mode are read back from AAudio. The transport is
+   classified as bit-perfect only when source precision is known, the granted output format can
+   carry every source bit, and the stream is exclusive at the source rate. A 24-bit source
+   requires I24 or I32; a 32-bit source requires I32. F32 carries at most 24 significant bits,
+   so it cannot preserve a 32-bit source bit for bit.
 2. Otherwise the device's own rate: an exclusive stream if there is one, else shared. If its
    rate differs from the file's, rubato resamples (windowed sinc, 256 taps, BlackmanHarris2,
    cubic interpolation over 256 sub-positions, f64 inside). The resampler is not created when
@@ -92,6 +106,13 @@ buffer and writes silence when the ring is empty. It does not allocate, lock, ca
 Java or log; a panic inside it is caught and costs one buffer of silence. A broken stream
 (device unplugged) raises a flag from AAudio's error callback; the engine sees it on its next
 write and reopens the output, which runs the negotiation again.
+
+The transport classification covers only the sample format, source rate, sharing mode and
+precision at the AAudio callback boundary. It does not certify Android's audio HAL, firmware,
+DAC, amplifier or analog output, and it does not inspect current EQ/gain settings. True end-to-end
+bit-perfect playback additionally requires EQ bypass, unity software gain, no resampling, and
+hardware that does not post-process audio. The app cannot verify the final analog chain from
+AAudio alone.
 
 At the end of a FLAC track, the decoder compares the audio with the MD5 stored in the file.
 A mismatch is reported after the track has played to its end (`ErrorKind::Corrupt`); files
