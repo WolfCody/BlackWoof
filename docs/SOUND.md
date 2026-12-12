@@ -30,7 +30,7 @@ red text colour.
 Choosing a mode while a track is playing restarts that track at the same position so the
 new path is heard at once; a paused track is restarted and paused again.
 
-**Equalizer**: an on/off line, a compact `[ PRESETS ]) picker, ten bands (31 Hz to 16 kHz,
+**Equalizer**: an on/off line, a compact `[ PRESETS ]` picker, ten bands (31 Hz to 16 kHz,
 octaves) in a scrollable list, and `[ -3 ] [ -1 ] [ +1 ] [ +3 ]` for the chosen band (tap a
 row to choose it), `[ RESET ]`, `[ BACK ]`. Range is +-12 dB in 1 dB steps. Touching a band
 switches the equalizer on. `RESET` sets every band to 0 dB and leaves the switch alone.
