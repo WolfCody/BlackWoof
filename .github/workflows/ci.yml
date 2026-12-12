@@ -115,9 +115,9 @@ jobs:
           # signed-32 source with every low bit in use, then encode it as 32-bit FLAC. FFmpeg
           # requires experimental strictness for >24-bit FLAC output.
           python3 - <<'PY'
-          import random, struct
+          import os, random, struct
           rng = random.Random(0xB1AC_32)
-          path = "$RUNNER_TEMP/flac_ref/random32_96000.s32le"
+          path = os.path.join(os.environ["RUNNER_TEMP"], "flac_ref", "random32_96000.s32le")
           with open(path, "wb") as f:
               edges = [-2**31, 2**31 - 1, -1, 0, 1, 0x12345678, -0x01234567]
               for i in range(96_000 * 2):
