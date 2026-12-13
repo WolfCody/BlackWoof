@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn preferences_survive_restart_without_opening_audio_or_library() { {
+    fn preferences_survive_restart_without_opening_audio_or_library() {
         let dir = std::env::temp_dir().join(format!("bw-preferences-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
