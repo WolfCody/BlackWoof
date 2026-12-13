@@ -25,3 +25,7 @@ Record CPU, total PSS, APK size, time to first sound, time to pause/resume, play
 - [ ] Stage 7 before/after measurements recorded; no new runtime logs, permissions, saved settings or dependencies.
 
 Status: Gaming PCM reuse was merged and passed CI #54; combined tile APK passed CI #59; subsequent hardening changes need their own green CI. Device measurements and physical-device acceptance remain pending. The app does not have a user-facing seek control yet; restoring a position decodes forward. No release acceptance is claimed.
+
+### Additional Rust-first candidate
+
+Sequential playback no longer allocates an identity permutation (on ARM64, 8 bytes per track of index payload removed, excluding allocator overhead); direct track selection is O(1) when Shuffle is off. Shuffle retains its existing random order. The UI uses Rust's count and screen key, coalesces redundant renders and avoids rebuilding identical view trees. These are structural changes, not measured CPU, PSS or battery results. Check same-size library refresh, EQ row edits, switching screens, repeated events and long lists on Android. The PCM path, EQ precision and Professional resampler/ring are unchanged.
