@@ -101,11 +101,13 @@ cp "$SO" "$OUT/$LIB"
 
 echo "== resources -> R.java"
 # Resources and generated Java IDs are built once, before either DEX build.
+# The compiled archive contains base resources, not overlays: pass it as an input,
+# not with -R (which rejects new resource names unless overlay additions are enabled).
 # "-0 arsc": resources.arsc stays uncompressed (required for apps targeting Android 11+).
 "$BT/aapt2" compile --dir "$ROOT/res" -o "$OUT/res.zip"
 mkdir -p "$OUT/generated"
 "$BT/aapt2" link -o "$OUT/base.apk" --java "$OUT/generated" \
-  --manifest "$ROOT/android/AndroidManifest.xml" -I "$ANDROID_JAR" -R "$OUT/res.zip" -0 arsc \
+  --manifest "$ROOT/android/AndroidManifest.xml" -I "$ANDROID_JAR" "$OUT/res.zip" -0 arsc \
   --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 
