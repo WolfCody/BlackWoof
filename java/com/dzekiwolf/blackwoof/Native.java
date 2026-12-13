@@ -3,7 +3,7 @@ package com.dzekiwolf.blackwoof;
 /** JNI entry points of libblackwoof.so. All decisions live in Rust; these only carry input. */
 final class Native {
     /** Must match API_VERSION in src/android_bridge.rs. */
-    static final int API_VERSION = 4;
+    static final int API_VERSION = 5;
 
     static final boolean LOADED;
 
@@ -29,6 +29,12 @@ final class Native {
     static final int CMD_NEXT = 4;
     static final int CMD_PREVIOUS = 5;
     static final int CMD_STOP = 6;
+    // Read-only command: returns TILE_* instead of EFFECT_*; no audio or scan is started.
+    static final int CMD_TILE_STATE = 7;
+    static final int TILE_NO_TRACK = 0;
+    static final int TILE_READY = 1;
+    static final int TILE_PLAYING = 2;
+    static final int TILE_PAUSED = 3;
 
     /** Button ids that Java itself must know (src/ui.rs); all others come from the screen text. */
     static final int ID_BACK = 10;

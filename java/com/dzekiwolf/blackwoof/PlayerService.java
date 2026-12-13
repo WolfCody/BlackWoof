@@ -30,6 +30,7 @@ import java.util.Arrays;
  * rule). START_NOT_STICKY: after the process dies nothing restarts, so nothing plays by itself.
  */
 public final class PlayerService extends Service {
+    static final String ACTION_TILE_TOGGLE = "com.dzekiwolf.blackwoof.action.TILE_TOGGLE";
     private static final String ACTION_PLAY_PAUSE = "com.dzekiwolf.blackwoof.action.PLAY_PAUSE";
     private static final String ACTION_PREVIOUS = "com.dzekiwolf.blackwoof.action.PREVIOUS";
     private static final String ACTION_NEXT = "com.dzekiwolf.blackwoof.action.NEXT";
@@ -115,6 +116,9 @@ public final class PlayerService extends Service {
     public void onCreate() {
         super.onCreate();
         Platform.init(this);
+        if (Native.LOADED) {
+            Native.nativeInit(getFilesDir().getAbsolutePath());
+        }
         handler = new Handler(Looper.getMainLooper());
         audio = getSystemService(AudioManager.class);
         getSystemService(NotificationManager.class).createNotificationChannel(
@@ -157,6 +161,10 @@ public final class PlayerService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        if (ACTION_TILE_TOGGLE.equals(action)) {
+            toggleFromTile();
+            return START_NOT_STICKY;
+        }
         if (ACTION_STOP.equals(action)) {
             command(Native.CMD_STOP);
             finish();
@@ -182,6 +190,41 @@ public final class PlayerService extends Service {
         return START_NOT_STICKY;
     }
 
+    /** A real tile click is the user gesture; foreground first, then focus and playback. */
+    private void toggleFromTile() {
+        enterForeground();
+        if (!Native.LOADED) {
+            finish();
+            return;
+        }
+        int before = Native.nativeCommand(Native.CMD_TILE_STATE);
+        if (before == Native.TILE_NO_TRACK) {
+            PlaybackTile.message(this, R.string.qs_no_track);
+            finish();
+            return;
+        }
+        if (before == Native.TILE_PLAYING) {
+            command(Native.CMD_PAUSE);
+            return;
+        }
+        if (!requestFocusNow()) {
+            PlaybackTile.message(this, R.string.qs_cannot_play);
+            if (before != Native.TILE_PAUSED) {
+                finish();
+            }
+            return;
+        }
+        int effects = Native.nativeCommand(Native.CMD_PLAY);
+        if (before == Native.TILE_READY && (effects & Native.EFFECT_START_SERVICE) == 0) {
+            PlaybackTile.message(this, R.string.qs_cannot_play);
+            finish();
+            return;
+        }
+        if (Native.nativeServiceReady() == 0) {
+            finish();
+        }
+    }
+
     @Override
     public void onDestroy() {
         instance = null;
@@ -191,6 +234,7 @@ public final class PlayerService extends Service {
         }
         abandonFocusNow();
         session.release();
+        PlaybackTile.playbackChanged();
         super.onDestroy();
     }
 
@@ -300,7 +344,7 @@ public final class PlayerService extends Service {
 
     // ---- audio focus: Android asks, Rust decides -------------------------------------------
 
-    private void requestFocusNow() {
+    private boolean requestFocusNow() {
         if (focusRequest == null) {
             focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setAudioAttributes(new AudioAttributes.Builder()
@@ -321,6 +365,7 @@ public final class PlayerService extends Service {
         if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED && Native.LOADED) {
             Native.nativeFocus(Native.FOCUS_DENIED);
         }
+        return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
     }
 
     private void abandonFocusNow() {
