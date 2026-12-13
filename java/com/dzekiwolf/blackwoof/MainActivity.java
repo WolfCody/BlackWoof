@@ -7,6 +7,8 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -16,6 +18,7 @@ import android.widget.BaseAdapter;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A thin renderer. Rust composes the whole text screen (src/ui.rs) and decides what every
@@ -35,16 +38,24 @@ public final class MainActivity extends Activity {
     private LinearLayout host;
     private ListView list;
     private boolean onLibrary;
+    private String lastScreen;
+    private String screenKey = "";
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean renderQueued = new AtomicBoolean();
 
     /** Called from Rust (through JNI) when what the screen shows has changed. */
     static void onUiChanged() {
         PlaybackTile.playbackChanged();
         final MainActivity activity = current;
-        if (activity != null) {
-            activity.runOnUiThread(new Runnable() {
+        if (activity != null && activity.renderQueued.compareAndSet(false, true)) {
+            // Always post: several Rust events may arrive in a single UI turn.
+            activity.uiHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    activity.render();
+                    activity.renderQueued.set(false);
+                    if (current == activity) {
+                        activity.render();
+                    }
                 }
             });
         }
@@ -167,26 +178,38 @@ public final class MainActivity extends Activity {
         if (screen == null) {
             screen = "S|gray\nT|BLACK WOOF\nT|Audio engine is not loaded";
         }
-        int first = 0;
-        int top = 0;
-        if (list != null) {
-            first = list.getFirstVisiblePosition();
-            View row = list.getChildAt(0);
-            top = row == null ? 0 : row.getTop();
+        // The Rust snapshot already carries the count and screen identity. Keep the
+        // existing views if the header is unchanged, but refresh visible row content.
+        if (screen.equals(lastScreen)) {
+            if (list != null) {
+                ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
+            }
+            return;
         }
-        host.removeAllViews();
-        list = null;
-
         String[] lines = screen.split("\n");
         int color = GRAY;
+        String nextKey = "";
         onLibrary = false;
         for (String line : lines) {
             if (line.startsWith("S|")) {
                 color = line.endsWith("red") ? RED : GRAY;
             } else if (line.startsWith("K|")) {
                 onLibrary = line.endsWith("library");
+            } else if (line.startsWith("V|")) {
+                nextKey = line.substring(2);
             }
         }
+        int first = 0;
+        int top = 0;
+        if (list != null && !nextKey.isEmpty() && nextKey.equals(screenKey)) {
+            first = list.getFirstVisiblePosition();
+            View row = list.getChildAt(0);
+            top = row == null ? 0 : row.getTop();
+        }
+        lastScreen = screen;
+        screenKey = nextKey;
+        host.removeAllViews();
+        list = null;
         for (String line : lines) {
             if (line.startsWith("T|")) {
                 host.addView(label(line.substring(2), color));
@@ -208,7 +231,8 @@ public final class MainActivity extends Activity {
             } else if (line.startsWith("LIST|")) {
                 list = new ListView(this);
                 list.setDivider(null);
-                list.setAdapter(new Rows(color));
+                int count = Math.max(0, id(line.substring(5)));
+                list.setAdapter(new Rows(color, count));
                 list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
                     @Override
                     public void onItemClick(AdapterView<?> parent, View view, int position, long rowId) {
@@ -217,7 +241,9 @@ public final class MainActivity extends Activity {
                 });
                 host.addView(list, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-                list.setSelectionFromTop(first, top);
+                if (count > 0) {
+                    list.setSelectionFromTop(Math.min(first, count - 1), top);
+                }
             }
         }
     }
@@ -260,14 +286,16 @@ public final class MainActivity extends Activity {
     /** Rows of the music list: the text of row i is asked from Rust when the row is drawn. */
     private final class Rows extends BaseAdapter {
         private final int color;
+        private final int count;
 
-        Rows(int color) {
+        Rows(int color, int count) {
             this.color = color;
+            this.count = count;
         }
 
         @Override
         public int getCount() {
-            return Native.LOADED ? Native.nativeItemCount() : 0;
+            return count;
         }
 
         @Override

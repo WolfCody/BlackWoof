@@ -13,7 +13,7 @@ Android ARM64, minSdk 28, targetSdk 35, package com.dzekiwolf.blackwoof. Rust 1.
 | playback_controller.rs | Очередь, состояние экрана, команды, аудиофокус, сохранение и запуск |
 | playlist.rs / storage.rs | RAM-очередь; единственный файл последнего воспроизведения |
 | ui.rs / media_session.rs | Текстовый протокол и снимки системных кнопок |
-| android_bridge.rs | JNI API v5, 13 экспортов, JNI_OnLoad; защита от unwind |
+| android_bridge.rs | JNI API v6, 13 экспортов, JNI_OnLoad; защита от unwind |
 | Java MainActivity / Platform | Отрисовка, ContentResolver, разрешения, выдача FD |
 | Java PlayerService / PlaybackTile | Foreground media service, системная MediaSession, аудиофокус и QS; плитка только по действию |
 
@@ -28,3 +28,7 @@ Android ARM64, minSdk 28, targetSdk 35, package com.dzekiwolf.blackwoof. Rust 1.
 Cargo --locked → AAPT2 base resources + R.java → javac → d8 → zip → zipalign 16 KB → apksigner. JNI и динамические зависимости проверяются verify_apk.sh, политика log — xtask. GitHub Actions проверяет host fixtures и повторяемость .so/DEX внутри запуска; это не воспроизводимость APK. Временный ключ вне репозитория, не попадает в артефакты. Не добавлять логирование в приложение ради отладки: использовать внешние ADB-измерения.
 
 Подробности звука: [SOUND.md](SOUND.md), ограничения и приёмка: [ROADMAP.md](ROADMAP.md).
+
+## Rust-first UI and queue optimization
+
+Rust supplies the exact screen identity (`V|...`) and row count (`LIST|n`) in a single snapshot. The Java renderer uses that count without further JNI count calls, coalesces pending UI events, retains unchanged view trees, and restores scrolling only within the same screen. Rows are still requested on demand, not copied into a second library. The JNI export count stays 13; `nativeItemCount` remains available for compatibility. Sequential queue order is implicit; only Shuffle allocates a permutation. Android framework objects (Activity, Service, TileService, Notification, MediaSession, ContentResolver) stay in thin Java adapters; moving their calls to JNI would not remove the framework or automatically improve performance. No new dependency.
