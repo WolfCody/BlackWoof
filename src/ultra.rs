@@ -302,44 +302,45 @@ const FORMATS: [Option<OutFormat>; 4] = [
     None,
 ];
 
-/// Opens the best stream available for a file at `file_rate`.
-///
-/// 1. The file's own rate, exclusive. It is only a bit-perfect transport candidate; after
-///    opening, source and granted format precision are checked separately. A stream that the
-///    system would resample or mix is dropped.
-/// 2. The device's own rate: an exclusive stream if the device has one, else a shared one. If
-///    that rate differs from the file's, the caller resamples; this is the only case where
-///    rubato is engaged.
-///
-/// Android answers a request for exclusive mode with a shared stream when it cannot do better,
-/// so "exclusive" is checked on what was granted, not on what was asked.
-pub fn negotiate<D: Device + ?Sized>(
-    file_rate: u32,
-    channels: usize,
-    device: &mut D,
-) -> Option<Granted> {
-    for format in FORMATS {
-        let request = Request { rate: Some(file_rate), format, exclusive: true, channels };
-        if let Some(granted) = device.try_open(&request) {
-            if granted.exclusive && granted.rate == file_rate {
-                return Some(granted);
+/// Opens the best available stream. Preserve the source rate in exclusive mode first,
+/// then prefer native-rate exclusive over native-rate shared. Within each tier, judge the
+/// actual granted precision, not the requested format. A device can grant a narrower format
+/// than requested; do not settle for it while another request may preserve the source bits.
+pub fn negotiate<D: Device + ?Sized>(input: StreamInfo, device: &mut D) -> Option<Granted> {
+    let wanted = input.bits_per_sample.filter(|&n| (1..=32).contains(&n)).unwrap_or(32);
+    let channels = input.channels as usize;
+    for (rate, exclusive) in [(Some(input.sample_rate), true), (None, true), (None, false)] {
+        let valid = |g: Granted| {
+            g.rate > 0 && g.rate <= MAX_RATE
+                && (!exclusive || g.exclusive)
+                && rate.is_none_or(|r| r == g.rate)
+        };
+        let mut best: Option<(Request, Granted)> = None;
+        for format in FORMATS {
+            let request = Request { rate, format, exclusive, channels };
+            if let Some(granted) = device.try_open(&request) {
+                if valid(granted) {
+                    if granted.format.precision_bits() >= wanted {
+                        return Some(granted);
+                    }
+                    if best.is_none_or(|(_, previous)| {
+                        granted.format.precision_bits() > previous.format.precision_bits()
+                    }) {
+                        best = Some((request, granted));
+                    }
+                }
+                device.discard();
             }
-            device.discard();
         }
-    }
-    for format in FORMATS {
-        let request = Request { rate: None, format, exclusive: true, channels };
-        if let Some(granted) = device.try_open(&request) {
-            if granted.exclusive {
-                return Some(granted);
+        // A lower-precision stream in this tier is still preferable to losing the source
+        // rate or exclusivity. Reopen the best observed request and validate the new grant.
+        if let Some((request, _)) = best {
+            if let Some(granted) = device.try_open(&request) {
+                if valid(granted) {
+                    return Some(granted);
+                }
+                device.discard();
             }
-            device.discard();
-        }
-    }
-    for format in FORMATS {
-        let request = Request { rate: None, format, exclusive: false, channels };
-        if let Some(granted) = device.try_open(&request) {
-            return Some(granted);
         }
     }
     None
@@ -463,6 +464,8 @@ struct Open {
     /// Converted audio (at the device's rate) the ring had no room for yet.
     pending: Vec<f64>,
     pending_at: usize,
+    /// The engine asked to play; wait until real PCM is queued before starting AAudio.
+    start_requested: bool,
     running: bool,
 }
 
@@ -490,6 +493,18 @@ impl Open {
 
     fn pending_left(&self) -> usize {
         self.pending.len() - self.pending_at
+    }
+
+    /// Never start an empty callback stream just because the engine called start before write.
+    /// One available PCM block is enough; short tracks are handled by drain as well.
+    fn start_buffered<D: Device>(&mut self, dev: &mut D) -> Result<(), Error> {
+        if self.start_requested && !self.running && self.pipe.level() > 0 {
+            if !dev.start() {
+                return Err(Error::new(ErrorKind::OutputControl));
+            }
+            self.running = true;
+        }
+        Ok(())
     }
 }
 
@@ -524,7 +539,7 @@ impl<D: Device> Sink for UltraSink<D> {
         let channels = info.channels as usize;
         let (pipe, feeder) = ring(RING_FRAMES, channels);
         self.dev.attach(feeder);
-        let Some(granted) = negotiate(info.sample_rate, channels, &mut self.dev) else {
+        let Some(granted) = negotiate(info, &mut self.dev) else {
             self.dev.close();
             return Err(Error::new(ErrorKind::OutputOpen));
         };
@@ -546,6 +561,7 @@ impl<D: Device> Sink for UltraSink<D> {
             resample,
             pending: Vec::new(),
             pending_at: 0,
+            start_requested: false,
             running: false,
         });
         Ok(())
@@ -555,17 +571,18 @@ impl<D: Device> Sink for UltraSink<D> {
         let Some(o) = self.open.as_mut() else {
             return Err(Error::new(ErrorKind::OutputControl));
         };
-        if !self.dev.start() {
-            return Err(Error::new(ErrorKind::OutputControl));
-        }
-        o.running = true;
-        Ok(())
+        o.start_requested = true;
+        o.start_buffered(&mut self.dev)
     }
 
     fn pause(&mut self) -> Result<(), Error> {
         let Some(o) = self.open.as_mut() else {
             return Err(Error::new(ErrorKind::OutputControl));
         };
+        o.start_requested = false;
+        if !o.running {
+            return Ok(());
+        }
         o.running = false;
         if self.dev.pause() {
             Ok(())
@@ -586,6 +603,7 @@ impl<D: Device> Sink for UltraSink<D> {
         // Converted audio the ring could not take last time goes first.
         loop {
             o.flush_pending();
+            o.start_buffered(&mut self.dev)?;
             if o.pending_left() == 0 {
                 break;
             }
@@ -604,6 +622,7 @@ impl<D: Device> Sink for UltraSink<D> {
                 let target = o.target();
                 let taken = o.pipe.push(samples, target);
                 if taken > 0 {
+                    o.start_buffered(&mut self.dev)?;
                     return Ok(taken / channels);
                 }
                 if Instant::now() >= deadline || self.dev.failed() {
@@ -616,6 +635,7 @@ impl<D: Device> Sink for UltraSink<D> {
                 // and holds back the next write, which keeps the memory bounded.
                 resample.process(samples, &mut o.pending)?;
                 o.flush_pending();
+                o.start_buffered(&mut self.dev)?;
                 Ok(frames)
             }
         }
@@ -635,15 +655,17 @@ impl<D: Device> Sink for UltraSink<D> {
         let Some(o) = self.open.as_mut() else {
             return;
         };
+        if should_abort() || self.dev.failed() {
+            return;
+        }
         if let Some(resample) = o.resample.as_mut() {
             let _ = resample.flush(&mut o.pending);
         }
-        // Everything into the ring first (the stream must be running for it to empty).
-        if !o.running {
-            if !self.dev.start() {
-                return;
-            }
-            o.running = true;
+        // Short resampled tracks may produce their first samples only during flush.
+        o.flush_pending();
+        o.start_requested = true;
+        if o.start_buffered(&mut self.dev).is_err() || !o.running {
+            return;
         }
         let mut waited = 0u64;
         loop {
@@ -887,6 +909,8 @@ mod tests {
         native_rate: u32,
         native_format: OutFormat,
         int32_ok: bool,
+        /// Simulate Android granting I16 even though I32 was requested.
+        downgrade_i32_request: bool,
         /// Exclusive streams accept only their native format when one is asked for.
         strict_exclusive: bool,
         /// Refuses exclusive requests outright (instead of falling back to shared).
@@ -935,6 +959,7 @@ mod tests {
                 native_rate,
                 native_format,
                 int32_ok,
+                downgrade_i32_request: false,
                 strict_exclusive,
                 refuse_exclusive,
                 feeder: None,
@@ -970,7 +995,11 @@ mod tests {
             let granted = if exclusive_ok {
                 Granted {
                     rate: request.rate.unwrap_or(self.native_rate),
-                    format: request.format.unwrap_or(self.native_format),
+                    format: if self.downgrade_i32_request && request.format == Some(OutFormat::I32) {
+                        OutFormat::I16
+                    } else {
+                        request.format.unwrap_or(self.native_format)
+                    },
                     exclusive: true,
                 }
             } else if request.exclusive && self.refuse_exclusive {
@@ -1091,7 +1120,7 @@ mod tests {
         let mut dev = FakeDevice::usb_dac();
         let (_pipe, feeder) = ring(100, 2);
         dev.attach(feeder);
-        let g = negotiate(96_000, 2, &mut dev).expect("opens");
+        let g = negotiate(stereo(96_000), &mut dev).expect("opens");
         assert_eq!(g, Granted { rate: 96_000, format: OutFormat::I32, exclusive: true });
         assert!(transport_is_bit_perfect(stereo(96_000), g));
         assert_eq!(dev.attempts.len(), 1, "no second guess needed");
@@ -1104,7 +1133,7 @@ mod tests {
         let mut dev = FakeDevice::new(vec![96_000], 96_000, OutFormat::I24, false, true, false);
         let (_pipe, feeder) = ring(100, 2);
         dev.attach(feeder);
-        let granted = negotiate(96_000, 2, &mut dev).expect("opens packed 24-bit output");
+        let granted = negotiate(stereo(96_000), &mut dev).expect("opens packed 24-bit output");
         assert_eq!(granted.format, OutFormat::I24);
         assert!(granted.exclusive);
         assert!(transport_is_bit_perfect(stereo(96_000), granted));
@@ -1112,6 +1141,32 @@ mod tests {
             dev.attempts.iter().map(|r| r.format).collect::<Vec<_>>(),
             vec![Some(OutFormat::I32), Some(OutFormat::F32), Some(OutFormat::I24)],
         );
+    }
+
+    #[test]
+    fn a_narrow_grant_does_not_hide_full_32_bit_native_format() {
+        let mut dev = FakeDevice::usb_dac();
+        dev.downgrade_i32_request = true;
+        let (_pipe, feeder) = ring(100, 2);
+        dev.attach(feeder);
+        let input = StreamInfo { bits_per_sample: Some(32), ..stereo(96_000) };
+        let g = negotiate(input, &mut dev).unwrap();
+        assert_eq!(g.format, OutFormat::I32);
+        assert!(transport_is_bit_perfect(input, g));
+        assert_eq!(dev.attempts.last().unwrap().format, None);
+    }
+
+    #[test]
+    fn narrower_fallback_uses_best_observed_precision_at_source_rate() {
+        let mut dev = FakeDevice::new(vec![96_000], 96_000, OutFormat::I16, true, false, false);
+        dev.downgrade_i32_request = true;
+        let (_pipe, feeder) = ring(100, 2);
+        dev.attach(feeder);
+        let input = StreamInfo { bits_per_sample: Some(32), ..stereo(96_000) };
+        let g = negotiate(input, &mut dev).unwrap();
+        assert_eq!(g, Granted { rate: 96_000, format: OutFormat::F32, exclusive: true });
+        assert!(!transport_is_bit_perfect(input, g));
+        assert_eq!(dev.granted, Some(g));
     }
 
     #[test]
@@ -1159,7 +1214,7 @@ mod tests {
         let mut dev = FakeDevice::phone();
         let (_pipe, feeder) = ring(100, 2);
         dev.attach(feeder);
-        let g = negotiate(44_100, 2, &mut dev).expect("opens");
+        let g = negotiate(stereo(44_100), &mut dev).expect("opens");
         assert_eq!(g.rate, 48_000, "the device's own rate, not the file's");
         assert!(g.exclusive, "exclusive at its native rate is still available");
         assert_eq!(g.format, OutFormat::I16, "the device's own format when I32/F32 are refused");
@@ -1173,7 +1228,7 @@ mod tests {
         let mut dev = FakeDevice::new(vec![], 48_000, OutFormat::F32, false, false, true);
         let (_pipe, feeder) = ring(100, 2);
         dev.attach(feeder);
-        let g = negotiate(44_100, 2, &mut dev).expect("shared works");
+        let g = negotiate(stereo(44_100), &mut dev).expect("shared works");
         assert_eq!(g, Granted { rate: 48_000, format: OutFormat::F32, exclusive: false });
     }
 
@@ -1200,7 +1255,7 @@ mod tests {
             }
             fn close(&mut self) {}
         }
-        assert!(negotiate(44_100, 2, &mut Dead).is_none());
+        assert!(negotiate(stereo(44_100), &mut Dead).is_none());
         let mut sink = UltraSink::new(Dead);
         assert_eq!(sink.open(stereo(44_100)).unwrap_err().kind, ErrorKind::OutputOpen);
     }
@@ -1347,6 +1402,39 @@ mod tests {
                 thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+
+    #[test]
+    fn start_waits_until_first_pcm_is_queued() {
+        let dev = FakeDevice::usb_dac();
+        let running = Arc::clone(&dev.running);
+        let mut sink = UltraSink::new(dev);
+        sink.open(stereo(48_000)).unwrap();
+        sink.start().unwrap();
+        assert!(!running.load(Ordering::SeqCst));
+        sink.pause().unwrap(); // no Android pause request for a stream that never started
+        assert_eq!(sink.write(&pattern(960)).unwrap(), 480);
+        assert!(!running.load(Ordering::SeqCst));
+        sink.start().unwrap();
+        assert!(running.load(Ordering::SeqCst));
+        sink.drain(&|| false);
+        sink.close();
+    }
+
+    #[test]
+    fn short_resampled_track_starts_during_drain_and_keeps_every_frame() {
+        let dev = FakeDevice::phone();
+        let captured = Arc::clone(&dev.captured);
+        let running = Arc::clone(&dev.running);
+        let mut sink = UltraSink::new(dev);
+        sink.open(stereo(44_100)).unwrap();
+        sink.start().unwrap();
+        let input = sine(1_000.0, 44_100.0, 100, 2);
+        assert_eq!(sink.write(&input).unwrap(), 100);
+        assert!(!running.load(Ordering::SeqCst));
+        sink.drain(&|| false);
+        sink.close();
+        assert_eq!(captured.lock().unwrap().samples.len(), (100u64 * 48_000).div_ceil(44_100) as usize * 2);
     }
 
     #[test]
