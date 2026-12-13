@@ -173,7 +173,7 @@ pub fn mode_of(index: usize) -> SoundMode {
 /// One row of the Sound list; the chosen mode is marked with `>`.
 pub fn mode_row_text(index: usize, mode: SoundMode, lang: Lang) -> String {
     let name = if index == 0 {
-        pick(lang, "Игровой - Symphonia lite", "Gaming - Symphonia lite")
+        "Gaming - Symphonia lite"
     } else {
         pick(lang, "Профессиональный - ULTRA HD", "Professional - ULTRA HD")
     };
@@ -571,9 +571,9 @@ mod tests {
     fn mode_rows_mark_the_chosen_mode() {
         assert_eq!(mode_row_text(0, SoundMode::Gaming, Lang::En), "> Gaming - Symphonia lite");
         assert_eq!(mode_row_text(1, SoundMode::Gaming, Lang::En), "  Professional - ULTRA HD");
-        assert_eq!(mode_row_text(0, SoundMode::Professional, Lang::Ru), "  Игровой - Symphonia lite");
+        assert_eq!(mode_row_text(0, SoundMode::Professional, Lang::Ru), "  Gaming - Symphonia lite");
         assert_eq!(mode_row_text(1, SoundMode::Professional, Lang::Ru), "> Профессиональный - ULTRA HD");
-        assert_eq!(mode_row_text(0, SoundMode::Gaming, Lang::Ru), "> Игровой - Symphonia lite");
+        assert_eq!(mode_row_text(0, SoundMode::Gaming, Lang::Ru), "> Gaming - Symphonia lite");
         assert_eq!(mode_row_text(0, SoundMode::Professional, Lang::En), "  Gaming - Symphonia lite");
         assert_eq!(mode_of(0), SoundMode::Gaming);
         assert_eq!(mode_of(1), SoundMode::Professional);

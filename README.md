@@ -14,6 +14,8 @@
 
 Документация: [дорожная карта и статус](docs/ROADMAP.md), [архитектура](docs/ARCHITECTURE.md), [инструкция пользователя](docs/USER_GUIDE.md), [Stage 7–8](docs/STAGE7-8.md), [плитка](docs/QUICK_SETTINGS.md), [звук](docs/SOUND.md).
 
+[CI #90](https://github.com/WolfCody/BlackWoof/actions/runs/49164532750): 129/129 тестов, APK 1 209 037 байт, native 1 086 680 байт, DEX 33 556 байт; проверки APK прошли для PR #13. Запрос разрешения при первом запуске и финальные изменения требуют своего CI.
+
 ## Сборка и проверки
 
 Сборка выполняется GitHub Actions без Gradle: Rust → `aapt2` (ресурсы и R.java) → `javac` → `d8` → `zip` → `zipalign` → `apksigner`.

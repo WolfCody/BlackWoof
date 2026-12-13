@@ -45,6 +45,9 @@ public final class MainActivity extends Activity {
     private static final int RED = 0xFFFF3B30;
 
     private static volatile MainActivity current;
+    // Only RAM: Android owns the actual grant and remembers a denial. Never poll permissions.
+    private static boolean startupPermissionConsidered;
+    private boolean audioPermissionPending;
 
     private LinearLayout host;
     private ListView list;
@@ -120,6 +123,7 @@ public final class MainActivity extends Activity {
         super.onResume();
         current = this;
         render();
+        maybeRequestStartupAudioPermission();
     }
 
     @Override
@@ -144,7 +148,9 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQUEST_AUDIO && Native.LOADED) {
+        if (requestCode == REQUEST_AUDIO) {
+            audioPermissionPending = false;
+            if (!Native.LOADED) return;
             boolean granted = grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             Native.nativePermissionResult(granted ? 1 : 0);
@@ -180,8 +186,27 @@ public final class MainActivity extends Activity {
             startPlaybackService();
         }
         if ((effects & Native.EFFECT_REQUEST_PERMISSION) != 0) {
-            requestPermissions(new String[] { Platform.audioPermission() }, REQUEST_AUDIO);
+            requestAudioPermission();
         }
+    }
+
+    // Ask on the first normal launcher entry, not on a tile, service, or ACTION_VIEW.
+    // A previous denial that requires a rationale stays an explicit Music-screen action.
+    private void maybeRequestStartupAudioPermission() {
+        if (startupPermissionConsidered || !Native.LOADED || getIntent() == null
+                || !Intent.ACTION_MAIN.equals(getIntent().getAction())) return;
+        startupPermissionConsidered = true;
+        if (!Platform.hasAudioPermission()
+                && !shouldShowRequestPermissionRationale(Platform.audioPermission())) {
+            requestAudioPermission();
+        }
+    }
+
+    private void requestAudioPermission() {
+        if (audioPermissionPending || Platform.hasAudioPermission()) return;
+        startupPermissionConsidered = true;
+        audioPermissionPending = true;
+        requestPermissions(new String[] { Platform.audioPermission() }, REQUEST_AUDIO);
     }
 
     /**

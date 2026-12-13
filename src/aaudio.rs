@@ -358,13 +358,15 @@ impl Sink for AAudioSink {
             let mut state = AAudioStream_getState(self.stream);
             let mut slices = 0u32;
             while state == STATE_STOPPING && slices < DRAIN_MAX_SLICES && !should_abort() {
+                // Count every call, even a spurious successful return with unchanged state.
+                // A buggy driver must not keep the Gaming worker in this loop forever.
+                slices += 1;
                 let mut next: i32 = state;
                 if AAudioStream_waitForStateChange(self.stream, state, &mut next, DRAIN_SLICE_NS)
                     == OK
                 {
                     state = next;
                 } else {
-                    slices += 1;
                     state = AAudioStream_getState(self.stream);
                 }
             }

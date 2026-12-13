@@ -267,9 +267,15 @@ impl Controller {
         {
             let mut core = self.core();
             if granted {
-                self.load_library(&mut core);
+                // A startup grant must not scan the library or open an audio file.
+                // Only a visible library that requested permission needs the worker now.
+                if core.screen == Screen::Library {
+                    self.load_library(&mut core);
+                }
             } else {
                 core.library_note = Note::Denied;
+                core.library_loaded = false;
+                core.visible = Vec::new();
             }
         }
         self.platform.ui_changed();
@@ -755,7 +761,10 @@ impl Controller {
                         core.library_note = Note::Denied;
                         core.library_loaded = false;
                     }
-                    Err(_) => core.library_note = Note::Error(ErrorKind::Internal),
+                    Err(_) => {
+                        core.library_note = Note::Error(ErrorKind::Internal);
+                        core.library_loaded = false;
+                    }
                 }
             }
             drop(core);
@@ -763,6 +772,7 @@ impl Controller {
         });
         if worker.is_err() {
             core.library_loading = false;
+            core.library_loaded = false;
             core.library_note = Note::Error(ErrorKind::Internal);
         }
     }
@@ -1019,6 +1029,41 @@ mod tests {
         assert_eq!(c.engine().position_ms(), at);
         assert_eq!(p.opens.load(Ordering::SeqCst), before + 1);
         assert!(p.capture_enabled.load(Ordering::SeqCst));
+        c.shutdown();
+    }
+
+    #[test]
+    fn startup_permission_grant_is_lazy_and_never_opens_audio() {
+        let (c, p) = controller(1_000);
+        c.permission_result(true);
+        assert!(!c.core().library_loading);
+        assert!(!c.core().library_loaded);
+        assert_eq!(p.queries.load(Ordering::SeqCst), 0);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 0);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        assert_eq!(p.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 0);
+        c.click(ID_BACK);
+        c.permission_result(false);
+        assert!(!c.core().library_loaded);
+        assert!(c.core().library_note == Note::Denied);
+        assert_eq!(p.queries.load(Ordering::SeqCst), 1);
+        c.shutdown();
+    }
+
+    #[test]
+    fn permission_granted_in_library_starts_only_one_query() {
+        let (c, p) = controller(1_000);
+        let gate = p.query_gate.lock().unwrap();
+        c.core().screen = Screen::Library;
+        c.permission_result(true);
+        c.permission_result(true);
+        assert!(c.core().library_loading);
+        drop(gate);
+        wait_for_library(&c);
+        assert_eq!(p.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 0);
         c.shutdown();
     }
 

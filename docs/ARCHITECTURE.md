@@ -42,3 +42,7 @@ Rust owns filtering, folder groups, duration/seek target, time formatting and qu
 Rust controls session-only capture policy, recreates active output and rejects streams that do not grant ALLOW_CAPTURE_BY_NONE when enabled. AAudio API 29 setter/getter are resolved once through libdl; API 28 still loads normally. Both output builders share this policy check; no PCM/DSP or callback changes. The Java SeekBar draws monospace characters only, retaining native input/accessibility. Inline EditText submits explicit searches; no per-keystroke scan or background work. Device capture and OEM behavior require verification.
 
 Search also matches artist names in the same in-memory filter, without extra MediaStore queries. The text progress control aligns the touch range with the visible glyphs.
+
+## First-launch audio permission
+
+Activity requests the existing audio permission only on a normal launcher entry, once per process unless an explicit library action requests it. Android retains the grant; no preferences or new persisted state. When Android indicates a previous denial needs a rationale, automatic prompting is skipped. Rust only starts MediaStore work if the library is open when a grant arrives; no audio is opened by the permission callback. The Gaming drain loop also counts every wait attempt, including spurious success. Professional output is untouched.
