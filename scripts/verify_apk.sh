@@ -67,6 +67,9 @@ ok "APK is 16 KB aligned and $LIB is stored uncompressed"
 SIGNATURE="$("$BT/apksigner" verify --verbose "$APK")" || fail "APK signature does not verify"
 head -n 6 <<<"$SIGNATURE"
 ok "APK signature verifies"
+if [ "${RELEASE_SIGNING:-0}" = 1 ]; then
+  bash "$(dirname "${BASH_SOURCE[0]}")/verify_release_cert.sh" "$APK"
+fi
 
 # --- native library: architecture, ELF alignment, dependencies, symbols ---------------------
 SO="$TMP/$LIB"

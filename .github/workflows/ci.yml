@@ -159,6 +159,14 @@ jobs:
         run: |
           bash scripts/verify_apk.sh build/BlackWoof-stage2.apk 2>&1 | tee verify-output.txt
 
+      - name: Reject test signer as official
+        run: |
+          if bash scripts/verify_release_cert.sh build/BlackWoof-stage2.apk; then
+            echo "::error::Disposable CI signer was accepted as official"
+            exit 1
+          fi
+          echo "OK: disposable signer rejected by official identity check"
+
       - name: Dependency policy
         run: |
           cargo tree --target aarch64-linux-android -e normal --prefix none ${LOCKED:?LOCKED is not set} | sort -u | tee build/deps.txt

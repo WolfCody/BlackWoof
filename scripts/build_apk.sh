@@ -10,9 +10,9 @@
 #   KEYSTORE_B64     base64 of a .jks (stable signing key); KEYSTORE_PASS (required with it),
 #                    KEY_ALIAS. Without it a throw-away key is generated, so every build has a
 #                    different signature (uninstall the old build before installing a new one).
-# Signing material is created in RUNNER_TEMP (or TMPDIR, or /tmp), never inside the repository,
-# is passed to keytool/apksigner through the environment, is never printed, and is removed by an
-# EXIT trap on success and on failure.
+# RELEASE_SIGNING=1 embeds the official signer check. RELEASE_UNSIGNED=1 builds only
+# its aligned unsigned input so the release workflow can sign in a separate secret-bearing step.
+# Signing material is handled by scripts/sign_apk.sh, outside the repository.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -80,15 +80,17 @@ build_dex() {
   "$BT/d8" --release --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output "$dir/dex" $classes
 }
 
-# Temporary signing material: outside the repository, removed on every exit path.
-SIGN_DIR=""
-cleanup() {
-  if [ -n "$SIGN_DIR" ]; then
-    rm -rf "$SIGN_DIR"
-  fi
-  rm -f "$OUT"/*.idsig
-}
-trap cleanup EXIT
+RELEASE_SIGNING="${RELEASE_SIGNING:-0}"
+RELEASE_UNSIGNED="${RELEASE_UNSIGNED:-0}"
+export RELEASE_SIGNING
+case "$RELEASE_SIGNING:$RELEASE_UNSIGNED" in
+  0:0|1:0|1:1) ;;
+  *) echo "ERROR: invalid release mode" >&2; exit 1 ;;
+esac
+if [ "$RELEASE_SIGNING:$RELEASE_UNSIGNED" = 1:0 ]; then
+  : "${KEYSTORE_B64:?Release requires a permanent keystore}"
+  : "${KEYSTORE_PASS:?Release requires a keystore password}"
+fi
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
@@ -109,6 +111,20 @@ mkdir -p "$OUT/generated"
   --manifest "$ROOT/android/AndroidManifest.xml" -I "$ANDROID_JAR" "$OUT/res.zip" -0 arsc \
   --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
+
+# The same checked-in public fingerprint is used by the APK verifier and runtime.
+CERT="$(tr -d '\r\n' < "$ROOT/android/release-cert.sha256")"
+[[ "$CERT" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: invalid release certificate fingerprint"; exit 1; }
+ENFORCE=false
+[ "$RELEASE_SIGNING" = 0 ] || ENFORCE=true
+cat > "$OUT/generated/ReleaseIdentity.java" <<EOF
+package com.dzekiwolf.blackwoof;
+final class ReleaseIdentity {
+    static final boolean ENFORCE = $ENFORCE;
+    static final String CERT_SHA256 = "$CERT";
+    private ReleaseIdentity() {}
+}
+EOF
 
 echo "== java -> dex"
 build_dex "$OUT/java1"
@@ -145,41 +161,9 @@ cp "$OUT/base.apk" "$OUT/unaligned.apk"
 # -P 16: page-align the stored .so files for 16 KB devices.
 "$BT/zipalign" -f -P 16 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
 
-echo "== sign"
-SIGN_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/blackwoof-sign.XXXXXX")"
-chmod 700 "$SIGN_DIR"
-case "$SIGN_DIR" in
-  "$ROOT"|"$ROOT"/*) echo "ERROR: signing directory is inside the repository"; exit 1 ;;
-esac
-KS="$SIGN_DIR/signing.jks"
-KEY_ALIAS="${KEY_ALIAS:-blackwoof}"
-if [ "${RELEASE_SIGNING:-0}" = 1 ]; then
-  : "${KEYSTORE_B64:?Release requires a permanent keystore}"
-  : "${KEYSTORE_PASS:?Release requires a keystore password}"
+if [ "${RELEASE_UNSIGNED:-0}" = 1 ]; then
+  echo "RELEASE INPUT OK: $OUT/aligned.apk (unsigned; not for distribution)"
+  exit 0
 fi
-if [ -n "${KEYSTORE_B64:-}" ]; then
-  [ -n "${KEYSTORE_PASS:-}" ] || { echo "ERROR: KEYSTORE_PASS is required together with KEYSTORE_B64"; exit 1; }
-  ( umask 077; printf '%s' "$KEYSTORE_B64" | base64 -d > "$KS" )
-  export BW_KS_PASS="$KEYSTORE_PASS"
-else
-  # Throw-away key with a random password. Passwords go to the tools through the environment,
-  # never on a command line and never to the log.
-  export BW_KS_PASS="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-  if ! keytool -genkeypair -keystore "$KS" -storepass:env BW_KS_PASS -keypass:env BW_KS_PASS \
-      -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
-      -dname "CN=BLACK WOOF test build" > /dev/null 2> "$SIGN_DIR/keytool.err"; then
-    echo "ERROR: keytool failed:"
-    cat "$SIGN_DIR/keytool.err"
-    exit 1
-  fi
-fi
-"$BT/apksigner" sign --ks "$KS" --ks-pass env:BW_KS_PASS --key-pass env:BW_KS_PASS \
-  --ks-key-alias "$KEY_ALIAS" --min-sdk-version "$MIN_SDK" \
-  --out "$OUT/$APK_NAME.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --verbose "$OUT/$APK_NAME.apk"
-# Remove the key as early as possible; the EXIT trap remains the safety net.
-rm -rf "$SIGN_DIR"
-SIGN_DIR=""
-unset BW_KS_PASS
-
+bash "$ROOT/scripts/sign_apk.sh" "$OUT/aligned.apk" "$OUT/$APK_NAME.apk"
 echo "BUILD OK: $OUT/$APK_NAME.apk"
