@@ -21,8 +21,9 @@ red text colour.
 
 `[ SOUND ]` on the player opens **Sound**:
 
-- a two-row list: `Gaming - Symphonia` and `Professional - ULTRA HD` (the chosen one has `>`);
-  Gaming is the default;
+- a two-row list: `Gaming - Symphonia lite` and `Professional - ULTRA HD` (the chosen one has `>`);
+  Gaming is the default; Symphonia lite is a UI label for the existing low-power path,
+  not a separate Symphonia fork or codec;
 - two lines about the chosen mode;
 - `[ EQUALIZER ]` and `[ BACK ]`.
 

@@ -173,7 +173,7 @@ pub fn mode_of(index: usize) -> SoundMode {
 /// One row of the Sound list; the chosen mode is marked with `>`.
 pub fn mode_row_text(index: usize, mode: SoundMode, lang: Lang) -> String {
     let name = if index == 0 {
-        pick(lang, "Игровой - Symphonia", "Gaming - Symphonia")
+        pick(lang, "Игровой - Symphonia lite", "Gaming - Symphonia lite")
     } else {
         pick(lang, "Профессиональный - ULTRA HD", "Professional - ULTRA HD")
     };
@@ -186,8 +186,8 @@ fn mode_help(mode: SoundMode, lang: Lang) -> &'static str {
     match mode {
         SoundMode::Gaming => pick(
             lang,
-            "Symphonia, общий вывод Android, 32-бит float. Бережёт батарею и процессор, пока вы играете.",
-            "Symphonia, Android shared output, 32-bit float. Easy on battery and CPU while you play.",
+            "Symphonia lite: общий вывод Android, float32 (резерв: I16). Приоритет — экономия батареи и CPU.",
+            "Symphonia lite: Android shared output, float32 (I16 fallback). Prioritizes battery and CPU efficiency.",
         ),
         SoundMode::Professional => pick(
             lang,
@@ -569,10 +569,12 @@ mod tests {
 
     #[test]
     fn mode_rows_mark_the_chosen_mode() {
-        assert_eq!(mode_row_text(0, SoundMode::Gaming, Lang::En), "> Gaming - Symphonia");
+        assert_eq!(mode_row_text(0, SoundMode::Gaming, Lang::En), "> Gaming - Symphonia lite");
         assert_eq!(mode_row_text(1, SoundMode::Gaming, Lang::En), "  Professional - ULTRA HD");
-        assert_eq!(mode_row_text(0, SoundMode::Professional, Lang::Ru), "  Игровой - Symphonia");
+        assert_eq!(mode_row_text(0, SoundMode::Professional, Lang::Ru), "  Игровой - Symphonia lite");
         assert_eq!(mode_row_text(1, SoundMode::Professional, Lang::Ru), "> Профессиональный - ULTRA HD");
+        assert_eq!(mode_row_text(0, SoundMode::Gaming, Lang::Ru), "> Игровой - Symphonia lite");
+        assert_eq!(mode_row_text(0, SoundMode::Professional, Lang::En), "  Gaming - Symphonia lite");
         assert_eq!(mode_of(0), SoundMode::Gaming);
         assert_eq!(mode_of(1), SoundMode::Professional);
     }

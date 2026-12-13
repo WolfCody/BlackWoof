@@ -4,6 +4,8 @@ The pre-optimization baseline is [CI #49](https://github.com/WolfCody/BlackWoof/
 
 The latest verified complete build before the tile is [CI #54](https://github.com/WolfCody/BlackWoof/actions/runs/49152845478), commit 7b443a9: 107 host tests passed, APK 1,159,808 bytes, native library 1,050,832 bytes, DEX 21,256 bytes. Combined tile + Gaming CI #57 passed 108 Rust tests but failed javac; not an APK result. [CI #59](https://github.com/WolfCody/BlackWoof/actions/runs/49153463465) (d8c74ec) passed all 108 tests and APK checks after both build fixes: APK 1,159,885 bytes, native 1,051,008 bytes, DEX 24,496 bytes. See [ROADMAP.md](ROADMAP.md) for the remaining gates.
 
+Latest verified candidate: [CI #86](https://github.com/WolfCody/BlackWoof/actions/runs/49162458248), commit df5e5cb (PR #11), 126 passed, 0 failed. APK 1,209,037 bytes; native 1,086,312 bytes; DEX 33,556 bytes. Native/DEX hashes matched within the run and APK verification passed. The owner reported that streamer mode and background playback work on HyperOS. Exact installed commit and remaining device scenarios were not independently verified.
+
 ## Stage 7: external performance measurements
 
 Gaming retains shared AAudio, POWER_SAVING, the source sample rate and existing float/I16 conversion. The engine now passes an immutable chunk and offset, allowing the Gaming sink to reuse converted PCM on partial writes. Professional's default sink path and f64 DSP, ring, resampler, I32 and FLAC verification are unchanged. Expected CPU savings depend on actual partial writes; no improvement is claimed until measured.
@@ -14,17 +16,21 @@ Record CPU, total PSS, APK size, time to first sound, time to pause/resume, play
 
 ## Stage 8: release acceptance
 
-- [ ] New CI passes with locked dependencies, APK verification and full 32-bit FLAC reference tests.
+- [x] Candidate PR #11 CI passes with locked dependencies, APK verification and 32-bit FLAC reference tests (#86).
+- [ ] Final main/release candidate passes the same checks after all changes.
 - [ ] Android 15 ARM64: permission denial/grant, large MediaStore library, repeated refresh and back navigation.
 - [ ] Local MP3, FLAC, WAV, OGG, mono and stereo; unsupported/corrupt files do not crash.
 - [ ] Next/Previous, shuffle, repeat off/all/one, natural end, missing file and restored position.
 - [ ] Background playback, lock screen, headset controls, notification, audio focus and calls.
 - [ ] Quick Settings tile: cold start, pause/resume, no-track and revoked URI, screen off and HyperOS battery restrictions.
+- [x] Owner-reported streamer mode and background playback on HyperOS (smoke test).
+- [ ] Streamer on/off comparison using internal audio capture, Gaming and Professional, unsupported API 28 and output failure.
+- [ ] Folder grouping, title/artist search, gray/red text controls, seek while paused, unknown duration and cancel background UI updates.
 - [ ] Gaming while a game is running; pause/resume and output changes.
 - [ ] Professional 16/24/32-bit PCM, EQ bypass, presets, USB DAC if available, shared fallback, unplug/reconnect.
 - [ ] Stage 7 before/after measurements recorded; no new runtime logs, permissions, saved settings or dependencies.
 
-Status: Gaming PCM reuse was merged and passed CI #54; combined tile APK passed CI #59; subsequent hardening changes need their own green CI. Device measurements and physical-device acceptance remain pending. The app does not have a user-facing seek control yet; restoring a position decodes forward. No release acceptance is claimed.
+Status: user-facing seek is implemented and decodes forward; indexed seek is not implemented. CI #86 is green for the previous candidate; the final merged version needs its own CI. Physical-device measurements remain pending. Gaming is now labelled Symphonia lite in the stabilization candidate; decoder, PCM and output are unchanged by this rename. No final release acceptance is claimed.
 
 ### Additional Rust-first candidate
 
