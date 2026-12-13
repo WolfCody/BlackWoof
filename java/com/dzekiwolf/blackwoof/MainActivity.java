@@ -224,7 +224,9 @@ public final class MainActivity extends Activity {
     private void render() {
         String screen = Native.LOADED ? Native.nativeScreen() : null;
         if (screen == null) {
-            screen = "S|gray\nT|BLACK WOOF\nT|Audio engine is not loaded";
+            screen = "S|gray\nT|BLACK WOOF\nT|" + (Native.SIGNATURE_OK
+                    ? "Audio engine is not loaded"
+                    : "Unofficial signature / Неофициальная подпись");
         }
         // The Rust snapshot already carries the count and screen identity. Keep the
         // existing views if the header is unchanged, but refresh visible row content.

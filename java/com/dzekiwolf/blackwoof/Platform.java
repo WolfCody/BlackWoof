@@ -2,6 +2,9 @@ package com.dzekiwolf.blackwoof;
 
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.content.pm.PackageInfo;
+import android.content.pm.Signature;
+import java.security.MessageDigest;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -21,6 +24,29 @@ final class Platform {
 
     static void init(Context context) {
         app = context.getApplicationContext();
+    }
+
+    /** Called once by Native before loading the engine. Android 28+ supplies verified signers. */
+    static boolean verifyOfficialSigner() {
+        if (!ReleaseIdentity.ENFORCE) return true;
+        Context context = app;
+        if (context == null) return false;
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(
+                    context.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
+            if (info.signingInfo == null) return false;
+            Signature[] signers = info.signingInfo.getApkContentsSigners();
+            if (signers == null || signers.length != 1) return false;
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(signers[0].toByteArray());
+            StringBuilder hex = new StringBuilder(64);
+            final char[] alphabet = "0123456789abcdef".toCharArray();
+            for (byte b : digest) {
+                hex.append(alphabet[(b & 0xff) >>> 4]).append(alphabet[b & 15]);
+            }
+            return ReleaseIdentity.CERT_SHA256.contentEquals(hex);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     static String audioPermission() {

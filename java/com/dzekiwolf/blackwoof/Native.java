@@ -5,15 +5,18 @@ final class Native {
     /** Must match API_VERSION in src/android_bridge.rs. */
     static final int API_VERSION = 8;
 
+    static final boolean SIGNATURE_OK = Platform.verifyOfficialSigner();
     static final boolean LOADED;
 
     static {
-        boolean ok;
-        try {
-            System.loadLibrary("blackwoof");
-            ok = true;
-        } catch (UnsatisfiedLinkError e) {
-            ok = false;
+        boolean ok = false;
+        if (SIGNATURE_OK) {
+            try {
+                System.loadLibrary("blackwoof");
+                ok = true;
+            } catch (UnsatisfiedLinkError e) {
+                ok = false;
+            }
         }
         LOADED = ok;
     }

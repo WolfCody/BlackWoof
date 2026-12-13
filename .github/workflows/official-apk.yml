@@ -1,0 +1,75 @@
+name: official-apk
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-sign:
+    # Never run a secret-bearing build for a pull request or an arbitrary branch.
+    if: github.ref == 'refs/heads/main'
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUST_VERSION: "1.90.0"
+      NDK_VERSION: "29.0.14206865"
+      BUILD_TOOLS_VERSION: "35.0.0"
+      PLATFORM_API: "35"
+      CARGO_INCREMENTAL: "0"
+      RELEASE_SIGNING: "1"
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
+          rustup default "$RUST_VERSION"
+
+      - name: Android SDK components
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS_VERSION" "platforms;android-$PLATFORM_API"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Host tests
+        run: cargo test --lib --locked
+
+      - name: Build official unsigned APK (no signing secrets)
+        env:
+          RELEASE_UNSIGNED: "1"
+          REPEAT_CHECK: "1"
+        run: bash scripts/build_apk.sh
+
+      - name: Sign with the permanent key and verify pinned signer
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: bash scripts/sign_apk.sh build/aligned.apk build/BlackWoof-official.apk
+
+      - name: Verify official APK
+        run: |
+          bash scripts/verify_apk.sh build/BlackWoof-official.apk
+          (cd build && sha256sum BlackWoof-official.apk > BlackWoof-official.apk.sha256)
+
+      - name: Upload verified official APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: blackwoof-official
+          if-no-files-found: error
+          path: |
+            build/BlackWoof-official.apk
+            build/BlackWoof-official.apk.sha256
