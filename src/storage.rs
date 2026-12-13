@@ -55,3 +55,31 @@ pub fn load(dir: &Path) -> Option<Last> {
     }
     Some(Last { uri, position_ms, title, artist })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_playback_round_trip_replaces_previous_and_rejects_bad_data() {
+        let dir = std::env::temp_dir().join(format!("bw-storage-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let mut last = Last {
+            uri: "content://media/external/audio/media/12".into(),
+            position_ms: 42_000, title: "Трек".into(), artist: "Wolf".into(),
+        };
+        save(&dir, &last).unwrap();
+        assert_eq!(load(&dir), Some(last.clone()));
+        last.position_ms = 90_000;
+        save(&dir, &last).unwrap();
+        assert_eq!(load(&dir), Some(last));
+        assert!(!dir.join(TMP_NAME).exists());
+        fs::write(dir.join(FILE_NAME), "BLACKWOOF1\nuri\ninvalid\n").unwrap();
+        assert_eq!(load(&dir), None);
+    }
+}

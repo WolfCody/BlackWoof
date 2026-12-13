@@ -185,3 +185,57 @@ impl Playlist {
         x
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue() -> Playlist {
+        let mut p = Playlist::new();
+        p.set_tracks((0..4).map(|i| Track {
+            uri: i.to_string(), title: i.to_string(), artist: String::new(),
+        }).collect(), Some("0"));
+        p
+    }
+
+    #[test]
+    fn repeat_modes_respect_manual_and_automatic_navigation() {
+        let mut p = queue();
+        assert_eq!(p.advance(false).unwrap().uri, "1");
+        p.cycle_repeat(); // All
+        p.cycle_repeat(); // One
+        assert_eq!(p.advance(true).unwrap().uri, "1");
+        assert_eq!(p.advance(false).unwrap().uri, "2");
+        p.cycle_repeat(); // Off
+        assert_eq!(p.advance(true).unwrap().uri, "3");
+        assert!(!p.can_advance_after_end());
+        assert!(p.advance(true).is_none());
+        p.cycle_repeat(); // All
+        assert_eq!(p.advance(true).unwrap().uri, "0");
+    }
+
+    #[test]
+    fn shuffle_visits_every_track_once_before_wrapping() {
+        let mut p = queue();
+        p.set_shuffle(true);
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(p.current().unwrap().uri.clone());
+        while let Some(t) = p.advance(true) {
+            assert!(seen.insert(t.uri.clone()));
+        }
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn rescan_preserves_current_uri_and_handles_empty_library() {
+        let mut p = queue();
+        p.select(2);
+        let track = p.current().unwrap().clone();
+        p.set_tracks(vec![track.clone()], Some("2"));
+        assert_eq!(p.current(), Some(&track));
+        p.set_tracks(vec![], Some("2"));
+        assert!(p.current().is_none());
+        assert!(p.advance(true).is_none());
+        assert!(p.previous().is_none());
+    }
+}

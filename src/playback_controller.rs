@@ -78,6 +78,8 @@ struct Core {
     auto_paused: bool,
     /// The equalizer band the -3/-1/+1/+3 buttons act on.
     eq_sel: usize,
+    library_loading: bool,
+    library_note: Note,
 }
 
 #[derive(Default)]
@@ -91,7 +93,7 @@ struct Outcome {
 pub struct Controller {
     engine: Engine,
     platform: Arc<dyn Platform>,
-    core: Mutex<Core>,
+    core: Arc<Mutex<Core>>,
 }
 
 impl Controller {
@@ -99,7 +101,7 @@ impl Controller {
         Controller {
             engine,
             platform,
-            core: Mutex::new(Core {
+            core: Arc::new(Mutex::new(Core {
                 dir: None,
                 playlist: Playlist::new(),
                 current: None,
@@ -110,7 +112,9 @@ impl Controller {
                 note: Note::None,
                 auto_paused: false,
                 eq_sel: 0,
-            }),
+                library_loading: false,
+                library_note: Note::None,
+            })),
         }
     }
 
@@ -188,7 +192,9 @@ impl Controller {
                             core.screen = Screen::Equalizer;
                         }
                         Screen::Sound => out = self.choose_mode(&mut core, row),
-                        _ => out.start = Self::select(&mut core, row),
+                        Screen::Library if core.library_loading => {},
+                        Screen::Library => out.start = Self::select(&mut core, row),
+                        Screen::Player => {},
                     }
                 }
                 _ => {}
@@ -212,7 +218,7 @@ impl Controller {
             if granted {
                 self.load_library(&mut core);
             } else {
-                core.note = Note::Denied;
+                core.library_note = Note::Denied;
             }
         }
         self.platform.ui_changed();
@@ -383,6 +389,7 @@ impl Controller {
     }
 
     pub fn shutdown(&self) {
+        self.core().library_note = Note::None;
         self.engine.shutdown();
     }
 
@@ -404,7 +411,7 @@ impl Controller {
             playing: state == State::Playing,
             shuffle: core.playlist.shuffle(),
             repeat: core.playlist.repeat(),
-            note: core.note,
+            note: if core.screen == Screen::Library { core.library_note } else { core.note },
             list_len: Self::rows(&core),
             mode: self.engine.mode(),
             eq: self.engine.eq().get(),
@@ -448,6 +455,7 @@ impl Controller {
             Screen::Sound => MODES,
             Screen::Equalizer => BANDS,
             Screen::EqPresets => EQ_PRESETS,
+            Screen::Library if core.library_loading => 0,
             Screen::Player | Screen::Library => core.playlist.len(),
         }
     }
@@ -515,24 +523,47 @@ impl Controller {
 
     fn open_library(&self, core: &mut Core) -> i32 {
         core.screen = Screen::Library;
-        core.note = Note::None;
         if !self.platform.has_audio_permission() {
+            core.library_note = Note::Denied;
             return EFFECT_REQUEST_PERMISSION;
         }
         self.load_library(core);
         0
     }
 
-    /// One query, only now (the user opened the list or pressed refresh); nothing runs later.
+    /// A single short-lived worker, only on demand. Repeated taps coalesce rather than
+    /// starting more workers. Query and parsing take place without the core lock.
     fn load_library(&self, core: &mut Core) {
-        match self.platform.query_tracks() {
-            None => core.note = Note::Denied,
-            Some(text) => {
-                let tracks = parse_tracks(&text);
-                core.note = if tracks.is_empty() { Note::Empty } else { Note::None };
-                let current = core.current.as_ref().map(|t| t.uri.clone());
-                core.playlist.set_tracks(tracks, current.as_deref());
+        if core.library_loading {
+            return;
+        }
+        core.library_loading = true;
+        core.library_note = Note::Loading;
+        let shared = Arc::clone(&self.core);
+        let platform = Arc::clone(&self.platform);
+        let worker = std::thread::Builder::new().name("bw-library".into()).spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                platform.query_tracks().map(|text| parse_tracks(&text))
+            }));
+            let mut core = shared.lock().unwrap_or_else(|e| e.into_inner());
+            core.library_loading = false;
+            if core.library_note == Note::Loading {
+                match result {
+                    Ok(Some(tracks)) => {
+                        core.library_note = if tracks.is_empty() { Note::Empty } else { Note::None };
+                        let current = core.current.as_ref().map(|t| t.uri.clone());
+                        core.playlist.set_tracks(tracks, current.as_deref());
+                    }
+                    Ok(None) => core.library_note = Note::Denied,
+                    Err(_) => core.library_note = Note::Error(ErrorKind::Internal),
+                }
             }
+            drop(core);
+            platform.ui_changed();
+        });
+        if worker.is_err() {
+            core.library_loading = false;
+            core.library_note = Note::Error(ErrorKind::Internal);
         }
     }
 
@@ -655,6 +686,8 @@ mod tests {
     struct FakePlatform {
         opens: AtomicUsize,
         wav: Vec<u8>,
+        queries: AtomicUsize,
+        query_thread: Mutex<Option<std::thread::ThreadId>>,
     }
 
     impl Platform for FakePlatform {
@@ -663,6 +696,8 @@ mod tests {
             Some(open_temp(&self.wav).into_raw_fd())
         }
         fn query_tracks(&self) -> Option<String> {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            *self.query_thread.lock().unwrap() = Some(std::thread::current().id());
             Some("1\tOne\tA\n2\tTwo\tB\n".to_string())
         }
         fn has_audio_permission(&self) -> bool {
@@ -706,6 +741,8 @@ mod tests {
         let platform = Arc::new(FakePlatform {
             opens: AtomicUsize::new(0),
             wav: wav_bytes(44_100, 1, frames),
+            queries: AtomicUsize::new(0),
+            query_thread: Mutex::new(None),
         });
         let engine = Engine::new(Arc::new(|_mode| -> Box<dyn Sink> { Box::new(SlowSink { channels: 1 }) }));
         let as_platform: Arc<dyn Platform> = platform.clone();
@@ -718,6 +755,25 @@ mod tests {
             assert!(Instant::now() < deadline, "never reached {want:?}, now {:?}", c.engine().state());
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn wait_for_library(c: &Controller) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while c.item_count() != 2 {
+            assert!(Instant::now() < deadline, "library did not load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn library_queries_on_a_worker() {
+        let (c, platform) = controller(1_000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        assert_eq!(platform.queries.load(Ordering::SeqCst), 1);
+        assert_ne!(*platform.query_thread.lock().unwrap(), Some(std::thread::current().id()));
+        assert_eq!(c.item(0), "One — A");
+        c.shutdown();
     }
 
     #[test]
@@ -820,6 +876,7 @@ mod tests {
         let _g = lock_fd();
         let (c, platform) = controller(1_500_000); // about three seconds with SlowSink
         c.click(ID_MUSIC);
+        wait_for_library(&c);
         c.click(ID_ITEM_BASE); // the first track
         assert_eq!(platform.opens.load(Ordering::SeqCst), 1);
         wait_for(&c, State::Playing);

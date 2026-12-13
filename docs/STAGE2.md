@@ -1,5 +1,7 @@
 # BLACK WOOF — Stage 2: audio engine + decoder
 
+> Historical milestone snapshot; see [README](../README.md) and [Stage 7–8](STAGE7-8.md) for current status.
+
 Версия приложения: `0.2.0-stage2`. Package: `com.dzekiwolf.blackwoof`.
 
 **Статус: проверки Stage 2 пройдены.** GitHub Actions для коммита `5305959` (`Add Cargo lockfile`) завершился со статусом `Success`. Владелец также сообщил, что установил APK на реальное устройство Android 15 / ARM64, приложение запускается и временный тестовый интерфейс Stage 2 работает.

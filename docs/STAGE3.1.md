@@ -1,5 +1,7 @@
 # BLACK WOOF — Stage 3.1: local Tracks library
 
+> Historical milestone snapshot; see [README](../README.md) and [Stage 7–8](STAGE7-8.md) for current status.
+
 ## Scope
 
 This milestone adds a minimal local music catalog backed by Android MediaStore.
