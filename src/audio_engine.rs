@@ -408,6 +408,13 @@ impl Engine {
         Ok(())
     }
 
+    /// State events must match the selected URI and the currently published session.
+    pub fn session_matches(&self, uri: &str, state: State) -> bool {
+        let session = lock(&self.session);
+        session.as_ref().is_some_and(|s|
+            s.shared.track_uri.as_deref() == Some(uri) && lock(&s.shared.ctl).state == state)
+    }
+
     /// A pause requested while the decoder is still opening must survive a reconfiguration.
     pub fn pause_requested(&self) -> bool {
         lock(&self.session).as_ref().is_some_and(|s| s.shared.flags().1)
