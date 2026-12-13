@@ -232,6 +232,9 @@ pub fn preset_name(preset: EqPreset, lang: Lang) -> &'static str {
         (EqPreset::Vocal, Lang::Ru) => "Вокал",
         (EqPreset::Acoustic, Lang::Ru) => "Акустика",
         (EqPreset::Podcast, Lang::Ru) => "Речь",
+        (EqPreset::LoFi, Lang::Ru) => "Lo-Fi",
+        (EqPreset::Punk, Lang::Ru) => "Панк",
+        (EqPreset::DeepWave, Lang::Ru) => "Deep / Wave",
         (EqPreset::Flat, Lang::En) => "Flat",
         (EqPreset::BassBoost, Lang::En) => "Bass boost",
         (EqPreset::Pop, Lang::En) => "Pop",
@@ -242,6 +245,9 @@ pub fn preset_name(preset: EqPreset, lang: Lang) -> &'static str {
         (EqPreset::Vocal, Lang::En) => "Vocal",
         (EqPreset::Acoustic, Lang::En) => "Acoustic",
         (EqPreset::Podcast, Lang::En) => "Podcast",
+        (EqPreset::LoFi, Lang::En) => "Lo-Fi",
+        (EqPreset::Punk, Lang::En) => "Punk",
+        (EqPreset::DeepWave, Lang::En) => "Deep / Wave",
     }
 }
 
@@ -585,6 +591,11 @@ mod tests {
         assert_eq!(preset_row_text(0, Some(EqPreset::Flat), Lang::En), "> Flat");
         assert_eq!(preset_row_text(3, Some(EqPreset::Rock), Lang::En), "> Rock");
         assert_eq!(preset_row_text(9, Some(EqPreset::Rock), Lang::Ru), "  Речь");
+        assert_eq!(preset_row_text(10, Some(EqPreset::LoFi), Lang::Ru), "> Lo-Fi");
+        assert_eq!(preset_row_text(11, Some(EqPreset::Punk), Lang::Ru), "> Панк");
+        assert_eq!(preset_row_text(11, Some(EqPreset::Punk), Lang::En), "> Punk");
+        assert_eq!(preset_row_text(12, Some(EqPreset::DeepWave), Lang::En), "> Deep / Wave");
+        assert_eq!(preset_row_text(12, Some(EqPreset::DeepWave), Lang::Ru), "> Deep / Wave");
         assert_eq!(active_preset_text(EqSettings::FLAT, Lang::En), "Flat");
         assert_eq!(
             active_preset_text(EqSettings { enabled: true, gains: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] }, Lang::En),

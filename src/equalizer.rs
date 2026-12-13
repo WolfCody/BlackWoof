@@ -61,10 +61,13 @@ pub enum EqPreset {
     Vocal,
     Acoustic,
     Podcast,
+    LoFi,
+    Punk,
+    DeepWave,
 }
 
 impl EqPreset {
-    pub const ALL: [EqPreset; 10] = [
+    pub const ALL: [EqPreset; 13] = [
         Self::Flat,
         Self::BassBoost,
         Self::Pop,
@@ -75,6 +78,9 @@ impl EqPreset {
         Self::Vocal,
         Self::Acoustic,
         Self::Podcast,
+        Self::LoFi,
+        Self::Punk,
+        Self::DeepWave,
     ];
 
     pub fn from_index(index: usize) -> Option<Self> {
@@ -93,6 +99,12 @@ impl EqPreset {
             Self::Vocal => [-3, -2, 0, 2, 4, 4, 2, 1, 0, -1],
             Self::Acoustic => [2, 2, 1, 0, 1, 2, 2, 1, 1, 2],
             Self::Podcast => [-4, -3, -1, 2, 4, 4, 2, 1, -2, -4],
+            // Warm bass and softly rolled-off treble; no added noise or distortion.
+            Self::LoFi => [1, 3, 2, 1, 0, -1, -2, -3, -5, -6],
+            // Guitar/vocal presence, punchy upper bass, controlled fizz.
+            Self::Punk => [-2, 1, 2, 1, 0, 2, 4, 3, 1, -1],
+            // Wave / Hardwave: sub-bass emphasis, clear low mids, soft treble.
+            Self::DeepWave => [5, 4, 1, -2, -1, 0, 1, 0, -2, -3],
         }
     }
 
@@ -633,14 +645,35 @@ mod tests {
 
     #[test]
     fn all_named_presets_stay_within_the_supported_gain_range() {
-        assert_eq!(EqPreset::ALL.len(), 10);
-        for preset in EqPreset::ALL {
+        assert_eq!(EqPreset::ALL.len(), 13);
+        for (index, preset) in EqPreset::ALL.into_iter().enumerate() {
+            assert_eq!(preset as usize, index);
+            assert_eq!(EqPreset::from_index(index), Some(preset));
+            assert_eq!(EqPreset::from_settings(EqSettings { enabled: preset.enabled(), gains: preset.gains() }), Some(preset));
             for gain in preset.gains() {
                 assert!((MIN_GAIN_DB..=MAX_GAIN_DB).contains(&gain), "{preset:?}: {gain}");
             }
         }
         assert!(!EqPreset::Flat.enabled());
         assert!(EqPreset::Rock.enabled());
+    }
+
+    #[test]
+    fn new_genre_presets_have_the_intended_relative_response() {
+        // Compare steady tones at equal input level, so automatic preamp cancels out.
+        let response = |preset: EqPreset, freq: f64, rate: u32| {
+            let mut eq = Equalizer::new(control(true, preset.gains()), rate, 1);
+            let mut data = sine(freq, f64::from(rate), rate as usize, 0.25);
+            eq.process(&mut data);
+            assert!(data.iter().all(|s| s.is_finite()));
+            peak_after(&data, rate as usize / 2)
+        };
+        for rate in [44_100, 48_000, 96_000] {
+            assert!(response(EqPreset::LoFi, 63.0, rate) > response(EqPreset::LoFi, 8_000.0, rate));
+            assert!(response(EqPreset::Punk, 2_000.0, rate) > response(EqPreset::Punk, 31.5, rate));
+            assert!(response(EqPreset::DeepWave, 31.5, rate) > response(EqPreset::DeepWave, 250.0, rate));
+            assert!(response(EqPreset::DeepWave, 63.0, rate) > response(EqPreset::DeepWave, 8_000.0, rate));
+        }
     }
 
     #[test]

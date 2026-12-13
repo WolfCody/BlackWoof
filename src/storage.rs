@@ -161,6 +161,19 @@ mod tests {
     }
 
     #[test]
+    fn every_named_preset_roundtrips_without_changing_settings_format() {
+        use crate::equalizer::EqPreset;
+        for preset in EqPreset::ALL {
+            let settings = Settings { eq: EqSettings { enabled: preset.enabled(), gains: preset.gains() }, ..Settings::default() };
+            let bytes = settings.encode();
+            assert_eq!(bytes.len(), 20);
+            let restored = Settings::decode(&bytes).unwrap();
+            assert_eq!(restored, settings);
+            assert_eq!(EqPreset::from_settings(restored.eq), Some(preset));
+        }
+    }
+
+    #[test]
     fn last_playback_round_trip_replaces_previous_and_rejects_bad_data() {
         let dir = std::env::temp_dir().join(format!("bw-storage-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();

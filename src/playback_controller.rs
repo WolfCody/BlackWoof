@@ -1595,6 +1595,13 @@ mod tests {
         c.click(ID_EQ_UP1);
         assert!(c.screen().contains("Preset: Custom"));
 
+        for (preset, name) in [(EqPreset::LoFi, "Lo-Fi"), (EqPreset::Punk, "Punk"), (EqPreset::DeepWave, "Deep / Wave")] {
+            c.click(ID_EQ_PRESETS);
+            c.click(ID_ITEM_BASE + preset as i32);
+            assert_eq!(c.engine().eq().get().gains, preset.gains());
+            assert!(c.screen().contains(&format!("Preset: {name}")));
+        }
+
         c.click(ID_EQ_PRESETS);
         c.click(ID_ITEM_BASE + EqPreset::Flat as i32);
         assert_eq!(c.engine().eq().get(), crate::equalizer::EqSettings::FLAT);

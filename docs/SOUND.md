@@ -35,8 +35,9 @@ row to choose it), `[ RESET ]`, `[ BACK ]`. Range is +-12 dB in 1 dB steps. Touc
 switches the equalizer on. `RESET` sets every band to 0 dB and leaves the switch alone.
 
 Built-in profiles: Flat, Bass boost, Pop, Rock, Electronic, Classical, Jazz, Vocal, Acoustic
-and Podcast. Profiles use restrained gains (within -4..+5 dB), and the existing calculated
-headroom preamp prevents boosted bands from clipping full-scale single tones. Selecting a
+Podcast, Lo-Fi, Punk and Deep / Wave. Profiles use restrained gains (within -6..+5 dB),
+and the existing calculated headroom preamp compensates the estimated peak frequency response.
+It does not guarantee clipping immunity for arbitrary transient or intersample peaks. Selecting a
 profile updates the same live DSP controls used by manual band edits; no restart is needed.
 A later manual edit changes its label to Custom. Flat disables processing and preserves the
 bit-exact bypass. Profiles are restored via their EQ settings; the separate 20-byte settings file is written only on a change.
@@ -171,3 +172,15 @@ Owner reports a brief click during rapid switching. The old callback stream was 
 ### Live DSP transitions
 
 Live EQ response changes crossfade two independent preallocated f64 filter banks over 40 ms; rapid changes coalesce until the current transition finishes. System ducking transitions over 10 ms and uses the same gain for all channels in a frame. Initial settings apply immediately; after a transition to Flat/off or unity gain, the respective stage is again an exact bypass. No limiter, dither, resampler retuning or callback allocation. Existing buffering still delays when the user hears a change. Numerical tone tests do not establish clipping immunity for arbitrary music; hardware listening tests remain necessary.
+
+### Genre EQ additions
+
+Band gains in dB (31.5, 63, 125, 250, 500 Hz, 1, 2, 4, 8, 16 kHz):
+
+| Profile | 31.5 | 63 | 125 | 250 | 500 | 1k | 2k | 4k | 8k | 16k |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Lo-Fi | 1 | 3 | 2 | 1 | 0 | -1 | -2 | -3 | -5 | -6 |
+| Punk | -2 | 1 | 2 | 1 | 0 | 2 | 4 | 3 | 1 | -1 |
+| Deep / Wave | 5 | 4 | 1 | -2 | -1 | 0 | 1 | 0 | -2 | -3 |
+
+Deep / Wave is a suggested voicing inspired by the owner's description of Forsch — Before, not a measured track-specific correction. Lo-Fi adds warmth without artificial crackle; Punk emphasizes guitars and vocals; Deep / Wave emphasizes sub-bass relative to low mids and treble. No stereo widening, reverb, new filters or dependencies; perceived space comes from the source recording. Existing preset indices and the 20-byte settings format are unchanged.
