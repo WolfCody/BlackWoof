@@ -38,6 +38,7 @@ pub const ID_EQ_RESET: i32 = 18;
 pub const ID_EQ_PRESETS: i32 = 19;
 pub const ID_FOLDERS: i32 = 20;
 pub const ID_CLEAR_SEARCH: i32 = 21;
+pub const ID_STREAMER: i32 = 22;
 /// List row `i` is reported as `ID_ITEM_BASE + i`.
 pub const ID_ITEM_BASE: i32 = 1000;
 
@@ -65,6 +66,7 @@ pub enum Note {
     Empty,
     Denied,
     Unavailable,
+    CaptureUnavailable,
     Error(ErrorKind),
 }
 
@@ -80,6 +82,7 @@ pub struct View<'a> {
     pub note: Note,
     pub list_len: usize,
     pub folders: bool,
+    pub streamer: bool,
     pub folder: Option<&'a str>,
     pub query: &'a str,
     pub mode: SoundMode,
@@ -113,6 +116,7 @@ pub fn note_text(note: Note, lang: Lang) -> String {
             "No access to music. Press REFRESH to try again.",
         ),
         Note::Unavailable => pick(lang, "Файл недоступен", "File is not available"),
+        Note::CaptureUnavailable => pick(lang, "Режим стримера недоступен (Android 10+)", "Streamer mode unavailable (Android 10+)"),
         Note::Error(kind) => match kind {
             ErrorKind::InvalidFd | ErrorKind::Io => pick(lang, "Файл недоступен", "File is not available"),
             ErrorKind::UnknownFormat => pick(lang, "Неизвестный формат", "Unknown format"),
@@ -328,6 +332,8 @@ pub fn render(v: &View) -> String {
                     (Repeat::One, Lang::En) => "ONE",
                 }
             ));
+            line(format!("B|{}|[ {}: {} ]", ID_STREAMER,
+                pick(lang, "СТРИМЕР", "STREAMER"), u8::from(v.streamer)));
             line(format!("T|{}", RULE));
             line(format!(
                 "H|{}|{}|{}|{}",
@@ -352,9 +358,8 @@ pub fn render(v: &View) -> String {
         Screen::Library => {
             line(format!("T|{}", pick(lang, "МУЗЫКА", "MUSIC LIBRARY")));
             line(format!("B|{}|[ {}: {} ]", ID_FOLDERS, pick(lang, "ПАПКИ", "FOLDERS"), u8::from(v.folders)));
-            line(format!("Q|{}", pick(lang, "ПОИСК", "SEARCH")));
+            line(format!("Q|{}|{}", pick(lang, "ПОИСК", "SEARCH"), clean(v.query)));
             if !v.query.is_empty() {
-                line(format!("T|{} {}", pick(lang, "Поиск:", "Search:"), clean(v.query)));
                 line(format!("B|{}|[ {} ]", ID_CLEAR_SEARCH, pick(lang, "СБРОС ПОИСКА", "CLEAR SEARCH")));
             }
             if let Some(folder) = v.folder {
@@ -465,6 +470,7 @@ mod tests {
             note: Note::None,
             list_len: 3,
             folders: false,
+            streamer: false,
             folder: None,
             query: "",
             mode: SoundMode::Gaming,
@@ -520,6 +526,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn streamer_and_inline_search_follow_text_protocol() {
+        let mut v = view(Screen::Player, Lang::Ru);
+        assert!(render(&v).contains("[ СТРИМЕР: 0 ]"));
+        v.streamer = true;
+        assert!(render(&v).contains("[ СТРИМЕР: 1 ]"));
+        v.screen = Screen::Library;
+        v.query = "Wolf|夜";
+        assert!(render(&v).contains("Q|ПОИСК|Wolf|夜\n"));
     }
 
     #[test]

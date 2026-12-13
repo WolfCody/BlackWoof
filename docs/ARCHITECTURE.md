@@ -13,7 +13,7 @@ Android ARM64, minSdk 28, targetSdk 35, package com.dzekiwolf.blackwoof. Rust 1.
 | playback_controller.rs | Очередь, состояние экрана, команды, аудиофокус, сохранение и запуск |
 | playlist.rs / storage.rs | RAM-очередь; единственный файл последнего воспроизведения |
 | ui.rs / media_session.rs | Текстовый протокол и снимки системных кнопок |
-| android_bridge.rs | JNI API v7, 16 экспортов, JNI_OnLoad; защита от unwind |
+| android_bridge.rs | JNI API v8, 16 экспортов, JNI_OnLoad; защита от unwind |
 | Java MainActivity / Platform | Отрисовка, ContentResolver, разрешения, выдача FD |
 | Java PlayerService / PlaybackTile | Foreground media service, системная MediaSession, аудиофокус и QS; плитка только по действию |
 
@@ -36,3 +36,7 @@ Rust supplies the exact screen identity (`V|...`) and row count (`LIST|n`) in a 
 ## Library filters and progress (JNI v7)
 
 Rust owns filtering, folder groups, duration/seek target, time formatting and queue mapping. Android supplies relative_path (API 29+) or parent of _data (API 28) and duration via MediaStore; the Activity renders native controls and runs a single visible-only one-second progress callback. Three additional JNI exports; no background UI polling. Seek restarts the decoder at the chosen position; no change to ULTRA HD DSP. Gaming skips decoding a new chunk while paused and reuses converted PCM even after a zero-progress retry. Verify device CPU/battery before claiming savings.
+
+## Streamer capture policy and text renderer (v8)
+
+Rust controls session-only capture policy, recreates active output and rejects streams that do not grant ALLOW_CAPTURE_BY_NONE when enabled. AAudio API 29 setter/getter are resolved once through libdl; API 28 still loads normally. Both output builders share this policy check; no PCM/DSP or callback changes. The Java SeekBar draws monospace characters only, retaining native input/accessibility. Inline EditText submits explicit searches; no per-keystroke scan or background work. Device capture and OEM behavior require verification.

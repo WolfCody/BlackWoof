@@ -29,7 +29,7 @@ use crate::guard::silence_panics;
 use crate::playback_controller::{Controller, Followup, Platform};
 
 /// Increase when the Java <-> native contract changes.
-const API_VERSION: i32 = 7;
+const API_VERSION: i32 = 8;
 
 type JniEnv = *mut c_void;
 type JniClass = *mut c_void;
@@ -180,6 +180,8 @@ impl Platform for AndroidPlatform {
         })
         .unwrap_or(false)
     }
+
+    fn set_streamer(&self, enabled: bool) -> bool { crate::aaudio::set_streamer(enabled) }
 
     fn duration_ms(&self, uri: &str) -> u64 {
         with_env(|env, c| {

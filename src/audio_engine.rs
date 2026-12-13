@@ -420,6 +420,17 @@ impl Engine {
         }
     }
 
+    /// Close the old output before applying a new stream policy. Silence its observer
+    /// exactly as when replacing a track; this is not a natural end or a user stop.
+    pub fn close_for_reconfigure(&self) {
+        let _serial = lock(&self.serial);
+        let previous = lock(&self.session).take();
+        if let Some(previous) = previous {
+            previous.shared.silence();
+            previous.stop_and_join();
+        }
+    }
+
     /// Stops playback and waits for the thread. For process teardown.
     pub fn shutdown(&self) {
         let _serial = lock(&self.serial);
