@@ -454,7 +454,7 @@ impl Resample {
             channels,
             rate_in: u64::from(rate_in),
             rate_out: u64::from(rate_out),
-            pending: Vec::with_capacity((RESAMPLE_CHUNK + 8192) * channels),
+            pending: Vec::with_capacity(RESAMPLE_CHUNK * channels),
             out64,
             skip,
             total_in: 0,
@@ -464,10 +464,22 @@ impl Resample {
 
     /// Converts `input` (interleaved, whole frames) and appends the result to `out`.
     pub fn process(&mut self, input: &[f64], out: &mut Vec<f64>) -> Result<(), Error> {
+        if input.len() % self.channels != 0 {
+            return Err(internal());
+        }
         self.total_in += (input.len() / self.channels) as u64;
-        self.pending.extend_from_slice(input);
-        while self.pending.len() >= RESAMPLE_CHUNK * self.channels {
-            self.run_chunk(out, None)?;
+        // Stage at most one fixed-input block at a time. Appending an entire
+        // decoder packet and draining the front repeatedly moved its remaining
+        // samples on every resampler call.
+        let mut remaining = input;
+        while !remaining.is_empty() {
+            let need = RESAMPLE_CHUNK * self.channels;
+            let take = (need - self.pending.len()).min(remaining.len());
+            self.pending.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.pending.len() == need {
+                self.run_chunk(out, None)?;
+            }
         }
         Ok(())
     }
@@ -1479,6 +1491,31 @@ mod tests {
         fragmented.flush(&mut actual).unwrap();
         assert_eq!(actual.len(), (12_345u64 * 44_100).div_ceil(96_000) as usize * 2);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn large_resampler_packets_do_not_grow_the_input_staging_buffer() {
+        let mut r = Resample::new(96_000, 48_000, 2).unwrap();
+        let capacity = r.pending.capacity();
+        let data = sine(997.0, 96_000.0, 32_771, 2);
+        let mut out = Vec::new();
+        r.process(&data[..6], &mut out).unwrap();
+        r.process(&data[6..], &mut out).unwrap();
+        assert_eq!(r.pending.capacity(), capacity);
+        assert!(r.pending.len() < RESAMPLE_CHUNK * 2);
+        r.flush(&mut out).unwrap();
+        assert_eq!(out.len(), 32_771u64.div_ceil(2) as usize * 2);
+        assert_eq!(r.pending.capacity(), capacity);
+    }
+
+    #[test]
+    fn resampler_rejects_incomplete_interleaved_frames() {
+        let mut r = Resample::new(96_000, 48_000, 2).unwrap();
+        let mut out = Vec::new();
+        assert!(r.process(&[0.0], &mut out).is_err());
+        assert_eq!(r.total_in, 0);
+        assert!(r.pending.is_empty());
+        assert!(out.is_empty());
     }
 
     #[test]
