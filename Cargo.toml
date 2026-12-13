@@ -16,12 +16,10 @@ name = "blackwoof"
 crate-type = ["cdylib"]
 
 [dependencies]
-# Decoding: MP3, FLAC, WAV/PCM, OGG Vorbis, AAC-LC (ADTS and ISO/MP4).
-# id3v1/id3v2 are tag parsers the probe needs in order to skip tags around MP3 frames.
-# No "opt-simd*" features: they pull in rustfft. To be measured in Stage 7, not assumed.
-symphonia = { version = "=0.6.0", default-features = false, features = [
-    "flac", "mp3", "ogg", "pcm", "vorbis", "wav", "id3v1", "id3v2", "aac", "isomp4",
-] }
+# Enable all stable codecs/containers supported by our pinned Symphonia release.
+# Explicitly keep SIMD and experimental video/subtitle codecs disabled.
+# No external multimedia runtime, platform decoder or network dependency.
+symphonia = { version = "=0.6.0", default-features = false, features = ["all"] }
 
 # Every Symphonia crate depends on `log`, so it cannot be removed from the tree.
 # This line adds NO logging: it only compiles every `log` macro out (no logger exists).

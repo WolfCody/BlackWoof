@@ -629,7 +629,7 @@ mod tests {
         }
     }
 
-    /// Runs only when `BW_FIXTURES` points at a directory with real MP3/FLAC/OGG/WAV/AAC files
+    /// Runs only when `BW_FIXTURES` points at a directory with real compressed/PCM audio files
     /// (CI generates them with ffmpeg; ffmpeg is not part of the app).
     #[test]
     fn real_fixtures_when_available() {
@@ -674,6 +674,37 @@ mod tests {
                 frames + slack >= want && frames <= want + slack,
                 "{name}: {frames} frames, expected about {want}"
             );
+            // Professional verification must accept the same audio and preserve every sample.
+            let mut verified = Decoder::open_with(File::open(&path).unwrap(), true)
+                .unwrap_or_else(|e| panic!("{name}: verified open failed: {e}"));
+            assert_eq!(verified.info(), dec.info(), "{name}: mode format mismatch");
+            let (professional, err) = drain(&mut verified);
+            assert!(err.is_none(), "{name}: verified decode error {err:?}");
+            assert_eq!(professional, samples, "{name}: mode PCM mismatch");
+            assert!(!verified.checksum_failed(), "{name}: checksum failed");
+        }
+    }
+
+    /// Lossless containers must preserve the reference PCM, not just produce audible samples.
+    #[test]
+    fn additional_lossless_formats_are_sample_exact_when_available() {
+        let Some(dir) = std::env::var_os("BW_FIXTURES") else { return; };
+        let dir = std::path::PathBuf::from(dir);
+        let _g = lock_fd();
+        let mut reference = Decoder::open(File::open(dir.join("src_stereo.wav")).unwrap()).unwrap();
+        let (expected, err) = drain(&mut reference);
+        assert!(err.is_none());
+        for name in ["stereo_alac.m4a", "stereo_pcm.aiff", "stereo_pcm.caf", "stereo_flac.mka"] {
+            let mut dec = Decoder::open_with(File::open(dir.join(name)).unwrap(), true).unwrap();
+            assert_eq!(dec.info().sample_rate, reference.info().sample_rate, "{name}");
+            assert_eq!(dec.info().channels, reference.info().channels, "{name}");
+            let (actual, err) = drain(&mut dec);
+            assert!(err.is_none(), "{name}: {err:?}");
+            assert_eq!(actual.len(), expected.len(), "{name}: length");
+            for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "{name}: sample {i}");
+            }
+            assert!(!dec.checksum_failed(), "{name}");
         }
     }
 
