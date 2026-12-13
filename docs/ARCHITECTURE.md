@@ -40,3 +40,5 @@ Rust owns filtering, folder groups, duration/seek target, time formatting and qu
 ## Streamer capture policy and text renderer (v8)
 
 Rust controls session-only capture policy, recreates active output and rejects streams that do not grant ALLOW_CAPTURE_BY_NONE when enabled. AAudio API 29 setter/getter are resolved once through libdl; API 28 still loads normally. Both output builders share this policy check; no PCM/DSP or callback changes. The Java SeekBar draws monospace characters only, retaining native input/accessibility. Inline EditText submits explicit searches; no per-keystroke scan or background work. Device capture and OEM behavior require verification.
+
+Search also matches artist names in the same in-memory filter, without extra MediaStore queries. The text progress control aligns the touch range with the visible glyphs.

@@ -5,6 +5,8 @@ import android.widget.EditText;
 import android.widget.SeekBar;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.inputmethod.EditorInfo;
@@ -308,6 +310,12 @@ public final class MainActivity extends Activity {
         searchField.setTextColor(color);
         searchField.setHintTextColor(color);
         searchField.setBackgroundColor(Color.BLACK);
+        if (Build.VERSION.SDK_INT >= 29) {
+            GradientDrawable cursorDrawable = new GradientDrawable();
+            cursorDrawable.setColor(color);
+            cursorDrawable.setSize(dp(2), dp(20));
+            searchField.setTextCursorDrawable(cursorDrawable);
+        }
         searchField.setPadding(0, 0, dp(4), 0);
         searchField.setMinHeight(dp(48));
         searchField.setHint(caption + "...");
@@ -362,9 +370,17 @@ public final class MainActivity extends Activity {
                     getResources().getDisplayMetrics());
             setThumb(null);
             setThumbOffset(0);
+            setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
             setBackgroundColor(Color.BLACK);
             setPadding(0, 0, 0, 0);
             setMinimumHeight(dp(48));
+        }
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            ink.setTextSize(normalSize);
+            float cell = Math.min(ink.measureText("-"), w / 26f);
+            // Match native touch coordinates to the centers of the first and last glyphs.
+            setPadding(Math.round(cell * 1.5f), 0, Math.max(0, w - Math.round(cell * 24.5f)), 0);
         }
         @Override protected synchronized void onDraw(Canvas canvas) {
             int cells = 24;

@@ -585,7 +585,8 @@ impl Controller {
         let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
         for i in 0..core.playlist.len() {
             let Some(track) = core.playlist.track(i) else { continue };
-            if !query.is_empty() && !track.title.to_lowercase().contains(&query) { continue; }
+            if !query.is_empty() && !track.title.to_lowercase().contains(&query)
+                && !track.artist.to_lowercase().contains(&query) { continue; }
             if core.folders {
                 if let Some(folder) = &core.folder {
                     if &track.folder != folder { continue; }
@@ -1043,6 +1044,9 @@ mod tests {
         assert!(c.item(0).contains("Music/Other"));
         c.click(ID_ITEM_BASE);
         assert_eq!(c.item(0), "Two — B");
+        c.search("b"); // artist B, not a title match
+        assert_eq!(c.item_count(), 1);
+        assert!(c.item(0).contains("Music/Other"));
         c.search("ONE");
         assert_eq!(c.item_count(), 1);
         c.click(ID_ITEM_BASE);
