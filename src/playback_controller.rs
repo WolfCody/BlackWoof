@@ -102,6 +102,7 @@ struct Core {
     query: String,
     visible: Vec<LibraryRow>,
     saved_settings: Settings,
+    metadata_dirty_uri: Option<String>,
 }
 
 #[derive(Default)]
@@ -121,10 +122,7 @@ pub struct Controller {
 
 impl Controller {
     pub fn new(engine: Engine, platform: Arc<dyn Platform>) -> Controller {
-        Controller {
-            engine,
-            platform,
-            core: Arc::new(Mutex::new(Core {
+        let core = Arc::new(Mutex::new(Core {
                 dir: None,
                 playlist: Playlist::new(),
                 current: None,
@@ -144,8 +142,18 @@ impl Controller {
                 query: String::new(),
                 visible: Vec::new(),
                 saved_settings: Settings::default(),
-            })),
-        }
+                metadata_dirty_uri: None,
+            }));
+        let metadata_core = Arc::clone(&core);
+        let metadata_platform = Arc::clone(&platform);
+        engine.set_metadata_observer(Arc::new(move |uri, tags| {
+            let changed = {
+                let mut core = metadata_core.lock().unwrap_or_else(|e| e.into_inner());
+                Self::apply_tags(&mut core, uri, &tags)
+            };
+            if changed { metadata_platform.ui_changed(); }
+        }));
+        Controller { engine, platform, core }
     }
 
     pub fn engine(&self) -> &Engine {
@@ -400,17 +408,15 @@ impl Controller {
         let mut followup = None;
         {
             let mut core = self.core();
-            if matches!(state, State::Playing | State::Paused | State::Ended | State::Failed) {
-                if let Some(uri) = core.current.as_ref().map(|track| track.uri.clone()) {
-                    if let Some(tags) = self.engine.take_track_tags(&uri) {
-                        if Self::apply_tags(&mut core, &uri, &tags) && state == State::Playing {
-                            self.save(&core, self.engine.position_ms());
-                        }
-                    }
-                }
-            }
             match state {
-                State::Playing => self.push_session(&core, state),
+                State::Playing => {
+                    if core.metadata_dirty_uri.as_deref().is_some_and(|uri|
+                        core.current.as_ref().is_some_and(|t| t.uri == uri)) {
+                        self.save(&core, self.engine.position_ms());
+                        core.metadata_dirty_uri = None;
+                    }
+                    self.push_session(&core, state);
+                }
                 State::Paused => {
                     let pos = self.engine.position_ms();
                     self.save(&core, pos);
@@ -848,27 +854,33 @@ impl Controller {
             if let Some(current) = core.current.as_mut() {
                 if current.uri == track.uri { current.duration_ms = track.duration_ms; }
             }
-            core.restore_ms = 0;
-            core.auto_paused = false;
-            self.save(&core, start_ms);
+            if core.current.as_ref().is_some_and(|t| t.uri == track.uri) {
+                core.restore_ms = 0;
+                core.auto_paused = false;
+                self.save(&core, start_ms);
+                core.metadata_dirty_uri = None;
+            }
         }
         if !paused { self.platform.request_focus(); }
         EFFECT_START_SERVICE
     }
 
     fn apply_tags(core: &mut Core, uri: &str, tags: &TrackTags) -> bool {
-        let Some(track) = core.current.as_mut() else { return false; };
-        if track.uri != uri { return false; }
         let mut changed = false;
-        if let Some(title) = &tags.title {
-            if track.title != *title { track.title.clone_from(title); changed = true; }
+        if let Some(track) = core.current.as_mut().filter(|t| t.uri == uri) {
+            if let Some(title) = &tags.title {
+                if track.title != *title { track.title.clone_from(title); changed = true; }
+            }
+            if let Some(artist) = &tags.artist {
+                if track.artist != *artist { track.artist.clone_from(artist); changed = true; }
+            }
+            if changed { core.metadata_dirty_uri = Some(uri.to_owned()); }
         }
-        if let Some(artist) = &tags.artist {
-            if track.artist != *artist { track.artist.clone_from(artist); changed = true; }
-        }
+        // The old worker may finish parsing after Next has selected another track.
+        // Keep its tags in its own queue row, never on the new current track.
         let row_changed = core.playlist.update_tags(uri, tags.title.as_deref(), tags.artist.as_deref());
         if row_changed && Self::filtered(core) { Self::rebuild_visible(core); }
-        changed
+        changed || row_changed
     }
 
     fn set_note(&self, note: Note) {
@@ -1087,6 +1099,28 @@ mod tests {
         assert_eq!(core.playlist.current().unwrap().uri, uri);
         assert!(!Controller::apply_tags(&mut core, &uri, &TrackTags::default()));
         assert_eq!(core.current.as_ref().unwrap().title, "Новое название");
+        assert_eq!(p.opens.load(Ordering::SeqCst), 0);
+        drop(core);
+        c.shutdown();
+    }
+
+    #[test]
+    fn late_tags_for_previous_track_survive_rapid_next_and_previous() {
+        let (c, p) = controller(1000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        let mut core = c.core();
+        core.current = core.playlist.select(0).cloned();
+        let old = core.current.as_ref().unwrap().uri.clone();
+        core.current = core.playlist.select(1).cloned();
+        let next = core.current.clone().unwrap();
+        let tags = TrackTags { title: Some("Recovered title".into()), artist: Some("Recovered artist".into()) };
+        assert!(Controller::apply_tags(&mut core, &old, &tags));
+        assert_eq!(core.current.as_ref(), Some(&next));
+        assert_eq!(core.playlist.current(), Some(&next));
+        core.current = core.playlist.previous().cloned();
+        assert_eq!(core.current.as_ref().unwrap().title, "Recovered title");
+        assert_eq!(core.current.as_ref().unwrap().artist, "Recovered artist");
         assert_eq!(p.opens.load(Ordering::SeqCst), 0);
         drop(core);
         c.shutdown();

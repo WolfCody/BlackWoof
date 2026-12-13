@@ -2,6 +2,7 @@
 //! Track list and shuffle order remain in RAM; only shuffle/repeat preferences are saved.
 
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Track {
@@ -22,6 +23,8 @@ pub enum Repeat {
 
 pub struct Playlist {
     tracks: Vec<Track>,
+    /// Only recovered tags for files in the current library, never persisted.
+    recovered: BTreeMap<String, (Option<String>, Option<String>)>,
     /// Allocated only for shuffled playback. Sequential playback indexes tracks directly.
     order: Vec<usize>,
     /// Position inside `order` of the current track.
@@ -39,6 +42,7 @@ impl Playlist {
             .unwrap_or(0x9E37_79B9_7F4A_7C15);
         Playlist {
             tracks: Vec::new(),
+            recovered: BTreeMap::new(),
             order: Vec::new(),
             pos: None,
             shuffle: false,
@@ -58,6 +62,10 @@ impl Playlist {
     /// Correct metadata for a known URI without rebuilding shuffle order or selecting a row.
     pub fn update_tags(&mut self, uri: &str, title: Option<&str>, artist: Option<&str>) -> bool {
         let Some(track) = self.tracks.iter_mut().find(|t| t.uri == uri) else { return false; };
+        if title.is_none() && artist.is_none() { return false; }
+        let cached = self.recovered.entry(uri.to_owned()).or_default();
+        if let Some(title) = title { cached.0 = Some(title.to_owned()); }
+        if let Some(artist) = artist { cached.1 = Some(artist.to_owned()); }
         let mut changed = false;
         if let Some(title) = title {
             if track.title != title { track.title = title.to_owned(); changed = true; }
@@ -90,7 +98,17 @@ impl Playlist {
     }
 
     /// Replaces the tracks. `current_uri` stays current if it is still in the new list.
-    pub fn set_tracks(&mut self, tracks: Vec<Track>, current_uri: Option<&str>) {
+    pub fn set_tracks(&mut self, mut tracks: Vec<Track>, current_uri: Option<&str>) {
+        // MediaStore may return numeric filenames again on refresh. Carry recovered
+        // fields only for URIs still present; removed files release their cache entries.
+        let mut old = std::mem::take(&mut self.recovered);
+        for track in &mut tracks {
+            if let Some(tags) = old.remove(&track.uri) {
+                if let Some(title) = &tags.0 { track.title.clone_from(title); }
+                if let Some(artist) = &tags.1 { track.artist.clone_from(artist); }
+                self.recovered.insert(track.uri.clone(), tags);
+            }
+        }
         self.tracks = tracks;
         let current = current_uri.and_then(|u| self.tracks.iter().position(|t| t.uri == u));
         self.rebuild_order(current);
@@ -249,6 +267,21 @@ mod tests {
         assert_eq!(p.current().unwrap().uri, next);
         assert!(p.select(99).is_none());
         assert_eq!(p.current().unwrap().uri, next);
+    }
+
+    #[test]
+    fn refresh_preserves_recovered_fields_and_drops_removed_files() {
+        let mut p = queue();
+        assert!(p.update_tags("0", Some("Title zero"), None));
+        assert!(p.update_tags("1", None, Some("Artist one")));
+        p.set_tracks(vec![Track { uri: "0".into(), title: "numeric".into(),
+            artist: "Android artist".into(), ..Track::default() }], Some("0"));
+        assert_eq!(p.current().unwrap().title, "Title zero");
+        assert_eq!(p.current().unwrap().artist, "Android artist");
+        assert_eq!(p.recovered.len(), 1);
+        assert!(!p.recovered.contains_key("1"));
+        p.set_tracks(vec![], None);
+        assert!(p.recovered.is_empty());
     }
 
     #[test]
