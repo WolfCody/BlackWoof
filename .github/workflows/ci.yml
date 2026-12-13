@@ -84,6 +84,14 @@ jobs:
           ff -i fixtures/src_stereo.wav -c:a libvorbis -q:a 4 fixtures/stereo.ogg
           ff -i fixtures/src_stereo.wav -c:a aac -profile:a aac_low -b:a 128k fixtures/stereo_aac.m4a
           ff -i fixtures/src_stereo.wav -c:a aac -profile:a aac_low -b:a 128k -f adts fixtures/stereo_adts.aac
+          ff -i fixtures/src_stereo.wav -c:a alac fixtures/stereo_alac.m4a
+          ff -i fixtures/src_stereo.wav -c:a pcm_s16be fixtures/stereo_pcm.aiff
+          ff -i fixtures/src_stereo.wav -c:a pcm_s16le fixtures/stereo_pcm.caf
+          ff -i fixtures/src_stereo.wav -c:a adpcm_ima_wav fixtures/stereo_ima.wav
+          ff -i fixtures/src_stereo.wav -c:a adpcm_ms fixtures/stereo_ms.wav
+          ff -i fixtures/src_stereo.wav -c:a mp2 -b:a 192k fixtures/stereo_mpeg2.mp2
+          ff -i fixtures/src_stereo.wav -c:a flac fixtures/stereo_flac.mka
+          ff -i fixtures/src_stereo.wav -c:a libvorbis -q:a 4 fixtures/stereo_vorbis.webm
           ff -f lavfi -i "sine=frequency=330:duration=3:sample_rate=22050" -ac 1 -c:a libmp3lame -b:a 64k fixtures/mono22k.mp3
           # MP3 with an embedded cover picture: the decoder must skip the picture, not keep it.
           cover="$RUNNER_TEMP/cover.jpg"
