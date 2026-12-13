@@ -1,5 +1,5 @@
 //! The play queue: the tracks of the list shown last, the current one, shuffle and repeat.
-//! Session-only and in memory. Nothing here is ever written to disk.
+//! Track list and shuffle order remain in RAM; only shuffle/repeat preferences are saved.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -104,6 +104,8 @@ impl Playlist {
         self.shuffle = on;
         self.rebuild_order(current);
     }
+
+    pub fn set_repeat(&mut self, repeat: Repeat) { self.repeat = repeat; }
 
     pub fn cycle_repeat(&mut self) {
         self.repeat = match self.repeat {

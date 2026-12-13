@@ -11,7 +11,7 @@ Android ARM64, minSdk 28, targetSdk 35, package com.dzekiwolf.blackwoof. Rust 1.
 | aaudio.rs | Shared POWER_SAVING Gaming с float/I16; Android FFI; отдельное callback-устройство Professional |
 | ultra.rs / equalizer.rs | f64 DSP, SPSC ring, sinc при несовпадении частот, точный bypass |
 | playback_controller.rs | Очередь, состояние экрана, команды, аудиофокус, сохранение и запуск |
-| playlist.rs / storage.rs | RAM-очередь; единственный файл последнего воспроизведения |
+| playlist.rs / storage.rs | RAM-очередь; два небольших файла состояния |
 | ui.rs / media_session.rs | Текстовый протокол и снимки системных кнопок |
 | android_bridge.rs | JNI API v8, 16 экспортов, JNI_OnLoad; защита от unwind |
 | Java MainActivity / Platform | Отрисовка, ContentResolver, разрешения, выдача FD |
@@ -21,7 +21,7 @@ Android ARM64, minSdk 28, targetSdk 35, package com.dzekiwolf.blackwoof. Rust 1.
 
 ## Данные и разрешения
 
-Сохраняется только URI, позиция, название и исполнитель в last_playback.txt; temp + fsync + rename. Режим, EQ, язык, цвет, shuffle/repeat в RAM. Ровно четыре uses-permission: FOREGROUND_SERVICE, FOREGROUND_SERVICE_MEDIA_PLAYBACK, READ_MEDIA_AUDIO и READ_EXTERNAL_STORAGE до API 32. BIND_QUICK_SETTINGS_TILE — защита входа в экспортируемый сервис, не новое запрашиваемое разрешение. INTERNET отсутствует.
+URI, позиция, название и исполнитель в last_playback.txt; настройки режима, EQ, языка, цвета, shuffle/repeat в отдельном versioned settings.cfg (20 байт), атомарная запись при изменении. История, очередь, поиск и стример не сохраняются. Ровно четыре uses-permission: FOREGROUND_SERVICE, FOREGROUND_SERVICE_MEDIA_PLAYBACK, READ_MEDIA_AUDIO и READ_EXTERNAL_STORAGE до API 32. BIND_QUICK_SETTINGS_TILE — защита входа в экспортируемый сервис, не новое запрашиваемое разрешение. INTERNET отсутствует.
 
 ## Сборка и проверки
 
