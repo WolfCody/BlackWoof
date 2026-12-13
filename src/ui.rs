@@ -57,6 +57,7 @@ pub enum Screen {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Note {
     None,
+    Loading,
     NoTrack,
     Empty,
     Denied,
@@ -97,6 +98,7 @@ fn pick<'a>(lang: Lang, ru: &'a str, en: &'a str) -> &'a str {
 pub fn note_text(note: Note, lang: Lang) -> String {
     let text = match note {
         Note::None => "",
+        Note::Loading => pick(lang, "Сканирование музыки…", "Scanning music…"),
         Note::NoTrack => pick(lang, "Выберите трек в разделе МУЗЫКА", "Choose a track in MUSIC"),
         Note::Empty => pick(lang, "Музыка не найдена", "No music found"),
         Note::Denied => pick(

@@ -1,0 +1,24 @@
+# BLACK WOOF — Stage 7 / Stage 8 validation
+
+The last verified baseline is [CI #49](https://github.com/WolfCody/BlackWoof/actions/runs/48951775263), commit 0ef2f9c: 102 host tests passed, APK 1,151,616 bytes, native library 1,046,432 bytes, DEX 21,256 bytes. These are baseline measurements, not results for the new changes.
+
+## Stage 7: external performance measurements
+
+Gaming retains shared AAudio, POWER_SAVING, the source sample rate and existing float/I16 conversion. The engine now passes an immutable chunk and offset, allowing the Gaming sink to reuse converted PCM on partial writes. Professional's default sink path and f64 DSP, ring, resampler, I32 and FLAC verification are unchanged. Expected CPU savings depend on actual partial writes; no improvement is claimed until measured.
+
+On a physical Android 15 ARM64 device, use the same local file, output, volume, screen state, battery state and game workload for baseline and candidate. Run each at least three times. Run `bash scripts/measure_device.sh gaming` while playing and repeat for idle, paused and Professional. The script makes read-only adb queries and writes no state to the app. The snapshots are not average CPU or energy measurements; use repeated samples and a controlled battery discharge test (or external power meter) for energy. Do not clear system battery statistics or add application logging.
+
+Record CPU, total PSS, APK size, time to first sound, time to pause/resume, playback interruptions with a game running and energy consumption over equal intervals. Device routing and Android mixer may differ. Accept Gaming changes only if there is no regression in audible output or stability. Keep Professional bit-exact reference tests green and compare on real hardware where possible.
+
+## Stage 8: release acceptance
+
+- [ ] New CI passes with locked dependencies, APK verification and full 32-bit FLAC reference tests.
+- [ ] Android 15 ARM64: permission denial/grant, large MediaStore library, repeated refresh and back navigation.
+- [ ] Local MP3, FLAC, WAV, OGG, mono and stereo; unsupported/corrupt files do not crash.
+- [ ] Next/Previous, shuffle, repeat off/all/one, natural end, missing file and restored position.
+- [ ] Background playback, lock screen, headset controls, notification, audio focus and calls.
+- [ ] Gaming while a game is running; pause/resume and output changes.
+- [ ] Professional 16/24/32-bit PCM, EQ bypass, presets, USB DAC if available, shared fallback, unplug/reconnect.
+- [ ] Stage 7 before/after measurements recorded; no new runtime logs, permissions, saved settings or dependencies.
+
+Status: implementation and host tests proposed; new CI and physical-device acceptance remain pending. The app does not have a user-facing seek control yet; restoring a position decodes forward. No release acceptance is claimed.

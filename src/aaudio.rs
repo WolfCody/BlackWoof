@@ -131,6 +131,8 @@ pub struct AAudioSink {
     pcm: Vec<i16>,
     /// Gaming's shared float stream is an intentional f64 -> f32 format conversion.
     float_pcm: Vec<f32>,
+    /// Number of converted samples in the current chunk; zero after reopening.
+    prepared: usize,
 }
 
 impl AAudioSink {
@@ -142,6 +144,7 @@ impl AAudioSink {
             int16: false,
             pcm: Vec::new(),
             float_pcm: Vec::new(),
+            prepared: 0,
         }
     }
 }
@@ -240,22 +243,36 @@ impl Sink for AAudioSink {
     }
 
     fn write(&mut self, samples: &[f64]) -> Result<usize, Error> {
-        if self.stream.is_null() || self.channels == 0 {
+        self.write_chunk(samples, 0)
+    }
+
+    fn write_chunk(&mut self, samples: &[f64], offset: usize) -> Result<usize, Error> {
+        if self.stream.is_null() || self.channels == 0 || offset > samples.len()
+            || offset % self.channels != 0
+        {
             return Err(Error::new(ErrorKind::OutputWrite));
         }
-        let frames = (samples.len() / self.channels).min(i32::MAX as usize) as i32;
+        let frames = ((samples.len() - offset) / self.channels).min(i32::MAX as usize) as i32;
         if frames == 0 {
             return Ok(0);
         }
-        let used = frames as usize * self.channels;
+        let used = samples.len() - samples.len() % self.channels;
+        // AAudio can accept only part of a write. Convert once for that chunk, then
+        // reuse the already converted suffix. Reopening may change the granted format.
+        if offset == 0 || self.prepared != used {
+            if self.int16 {
+                self.pcm.clear();
+                self.pcm.extend(samples[..used].iter().map(|&s| f64_to_i16(s)));
+            } else {
+                self.float_pcm.clear();
+                self.float_pcm.extend(samples[..used].iter().map(|&s| s as f32));
+            }
+            self.prepared = used;
+        }
         let data: *const c_void = if self.int16 {
-            self.pcm.clear();
-            self.pcm.extend(samples[..used].iter().map(|&s| f64_to_i16(s)));
-            self.pcm.as_ptr() as *const c_void
+            self.pcm[offset..].as_ptr() as *const c_void
         } else {
-            self.float_pcm.clear();
-            self.float_pcm.extend(samples[..used].iter().map(|&s| s as f32));
-            self.float_pcm.as_ptr() as *const c_void
+            self.float_pcm[offset..].as_ptr() as *const c_void
         };
         // SAFETY: `data` points at `frames * channels` values in the format the stream was
         // opened with (f32 from `float_pcm`, or i16 from `pcm`); both outlive the call.
@@ -295,6 +312,7 @@ impl Sink for AAudioSink {
     }
 
     fn close(&mut self) {
+        self.prepared = 0;
         if self.stream.is_null() {
             return;
         }

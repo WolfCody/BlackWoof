@@ -41,6 +41,12 @@ pub trait Sink {
     /// Blocking write of interleaved samples (32-bit float, nominal range -1.0..=1.0).
     /// Returns the number of FRAMES accepted, which may be fewer than offered.
     fn write(&mut self, samples: &[f64]) -> Result<usize, Error>;
+    /// Write the remaining part of one immutable decoded chunk. The default keeps the
+    /// existing sink contract; Gaming can reuse its converted PCM across partial writes.
+    /// Offset is in interleaved samples, not frames. Offset zero begins a new chunk.
+    fn write_chunk(&mut self, samples: &[f64], offset: usize) -> Result<usize, Error> {
+        self.write(&samples[offset..])
+    }
     /// Frames (of the input stream) already written to this sink that have not been played yet.
     /// Only a sink that reads ahead (a ring buffer) needs to say; the position shown and saved
     /// is the written position minus this.
@@ -575,7 +581,7 @@ fn write_all(
             }
             pb.started = true;
         }
-        match sink.write(&samples[offset..]) {
+        match sink.write_chunk(samples, offset) {
             Ok(0) => {
                 idle += 1;
                 if idle >= MAX_IDLE_WRITES {
