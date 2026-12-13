@@ -108,6 +108,7 @@ struct Outcome {
     effects: i32,
     /// The track is restarted only to apply another sound mode and was paused: pause it again.
     pause_after: bool,
+    reconfigure: bool,
 }
 
 pub struct Controller {
@@ -256,7 +257,17 @@ impl Controller {
         }
         let mut effects = out.effects;
         if let Some((track, at)) = out.start {
-            effects |= self.start_with_pause(track, at, out.pause_after);
+            if out.reconfigure {
+                // Drop the previous path even if the replacement URI cannot be opened.
+                // In particular, Gaming must never leave an old ULTRA callback running.
+                self.engine.close_for_reconfigure();
+            }
+            let started = self.start_with_pause(track, at, out.pause_after);
+            if out.reconfigure && started == 0 {
+                self.platform.stop_service();
+                self.platform.abandon_focus();
+            }
+            effects |= started;
         }
         self.platform.ui_changed();
         effects
@@ -689,11 +700,17 @@ impl Controller {
         self.engine.set_mode(mode);
         let state = self.engine.state().0;
         match (&core.current, state) {
-            (Some(track), State::Playing | State::Paused) => Outcome {
-                start: Some((track.clone(), self.engine.position_ms())),
-                pause_after: state == State::Paused,
-                ..Outcome::default()
-            },
+            (Some(track), State::Opening | State::Playing | State::Paused) => {
+                let track = track.clone();
+                let at = self.engine.position_ms();
+                core.restore_ms = at;
+                Outcome {
+                    start: Some((track, at)),
+                    pause_after: state == State::Paused || self.engine.pause_requested(),
+                    reconfigure: true,
+                    ..Outcome::default()
+                }
+            }
             _ => Outcome::default(),
         }
     }
@@ -910,11 +927,13 @@ mod tests {
         query_gate: Mutex<()>,
         capture_supported: std::sync::atomic::AtomicBool,
         capture_enabled: std::sync::atomic::AtomicBool,
+        refuse_open: std::sync::atomic::AtomicBool,
     }
 
     impl Platform for FakePlatform {
         fn open_fd(&self, _uri: &str) -> Option<i32> {
             self.opens.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_open.load(Ordering::SeqCst) { return None; }
             Some(open_temp(&self.wav).into_raw_fd())
         }
         fn query_tracks(&self) -> Option<String> {
@@ -974,6 +993,7 @@ mod tests {
             query_gate: Mutex::new(()),
             capture_supported: std::sync::atomic::AtomicBool::new(true),
             capture_enabled: std::sync::atomic::AtomicBool::new(false),
+            refuse_open: std::sync::atomic::AtomicBool::new(false),
         });
         let engine = Engine::new(Arc::new(|_mode| -> Box<dyn Sink> { Box::new(SlowSink { channels: 1 }) }));
         let as_platform: Arc<dyn Platform> = platform.clone();
@@ -1196,6 +1216,74 @@ mod tests {
         assert!(c.item(0).starts_with("  "));
         c.click(ID_ITEM_BASE);
         assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        c.shutdown();
+    }
+
+    #[test]
+    fn switching_to_gaming_closes_old_professional_even_if_file_is_unavailable() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        c.engine().set_mode(SoundMode::Professional);
+        c.open_external("content://test/audio");
+        wait_for(&c, State::Playing);
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        let at = c.engine().position_ms();
+        p.refuse_open.store(true, Ordering::SeqCst);
+        c.click(ID_SOUND);
+        assert_eq!(c.click(ID_ITEM_BASE), 0);
+        assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        assert_eq!(c.engine().state().0, State::Idle);
+        assert_eq!(c.core().restore_ms, at);
+        assert!(c.core().note == Note::Unavailable);
+        c.shutdown();
+    }
+
+    #[test]
+    fn mode_change_restarts_paused_playback_without_resuming() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        c.engine().set_mode(SoundMode::Professional);
+        c.open_external("content://test/audio");
+        wait_for(&c, State::Playing);
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        let at = c.engine().position_ms();
+        c.click(ID_SOUND);
+        assert_eq!(c.click(ID_ITEM_BASE), EFFECT_START_SERVICE);
+        wait_for(&c, State::Paused);
+        assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        assert_eq!(c.engine().position_ms(), at);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 2);
+        c.shutdown();
+    }
+
+    #[test]
+    fn mode_change_during_opening_preserves_pending_pause() {
+        let _g = lock_fd();
+        let (mut c, p) = controller(100_000);
+        let gate = Arc::new(Mutex::new(()));
+        let worker_gate = Arc::clone(&gate);
+        let hold = gate.lock().unwrap();
+        c.engine = Engine::new(Arc::new(move |_mode| -> Box<dyn Sink> {
+            let _guard = worker_gate.lock().unwrap();
+            Box::new(SlowSink { channels: 1 })
+        }));
+        c.engine().set_mode(SoundMode::Professional);
+        c.open_external("content://test/audio");
+        assert_eq!(c.engine().state().0, State::Opening);
+        c.command(CMD_PAUSE);
+        let outcome = c.choose_mode(&mut c.core(), 0);
+        assert!(outcome.reconfigure);
+        assert!(outcome.pause_after);
+        assert!(outcome.start.is_some());
+        drop(hold);
+        c.engine.close_for_reconfigure();
+        let (track, at) = outcome.start.unwrap();
+        assert_eq!(c.start_with_pause(track, at, outcome.pause_after), EFFECT_START_SERVICE);
+        wait_for(&c, State::Paused);
+        assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 2);
         c.shutdown();
     }
 

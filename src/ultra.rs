@@ -1323,6 +1323,23 @@ mod tests {
     }
 
     #[test]
+    fn resampler_output_is_independent_of_input_packet_boundaries() {
+        let data = sine(997.0, 96_000.0, 12_345, 2);
+        let mut whole = Resample::new(96_000, 44_100, 2).unwrap();
+        let mut fragmented = Resample::new(96_000, 44_100, 2).unwrap();
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        whole.process(&data, &mut expected).unwrap();
+        whole.flush(&mut expected).unwrap();
+        for chunk in data.chunks(2 * 317) {
+            fragmented.process(chunk, &mut actual).unwrap();
+        }
+        fragmented.flush(&mut actual).unwrap();
+        assert_eq!(actual.len(), (12_345u64 * 44_100).div_ceil(96_000) as usize * 2);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn a_tone_near_the_top_of_the_band_survives_too() {
         // 20 kHz at 44.1 kHz going to 48 kHz: close to the edge, where a poor filter rolls off
         let input = sine(20_000.0, 44_100.0, 44_100, 2);
@@ -1483,6 +1500,35 @@ mod tests {
         assert_eq!(output.format, Some(OutFormat::I32));
         assert_eq!(output.samples.len(), data.len(), "no frames lost or added");
         assert_eq!(output.samples, data, "all 32 source bits survive the ring and callback");
+    }
+
+    #[test]
+    fn maximum_supported_rate_preserves_all_32_bits_and_stops_callbacks_on_close() {
+        let dev = FakeDevice::new(vec![384_000], 384_000, OutFormat::I32, true, false, false);
+        let captured = Arc::clone(&dev.captured);
+        let callbacks = Arc::clone(&dev.callbacks);
+        let running = Arc::clone(&dev.running);
+        let mut sink = UltraSink::new(dev);
+        let info = StreamInfo { sample_rate: 384_000, channels: 2, bits_per_sample: Some(32) };
+        sink.open(info).unwrap();
+        assert_eq!(sink.granted(), Some(Granted { rate: 384_000, format: OutFormat::I32, exclusive: true }));
+        assert!(sink.transport_is_bit_perfect());
+        assert!(sink.open.as_ref().unwrap().resample.is_none());
+        sink.start().unwrap();
+        let data: Vec<f64> = (0..8192).map(|i| {
+            let value = (i as i32).wrapping_mul(0x1234_5679);
+            f64::from(value) / 2_147_483_648.0
+        }).collect();
+        write_all(&mut sink, &data, 2);
+        sink.drain(&|| false);
+        sink.close();
+        assert_eq!(captured.lock().unwrap().samples, data);
+        assert!(sink.open.is_none());
+        assert!(!running.load(Ordering::SeqCst));
+        assert!(sink.dev.runner.is_none());
+        let before = callbacks.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(callbacks.load(Ordering::SeqCst), before);
     }
 
     #[test]

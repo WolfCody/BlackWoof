@@ -388,6 +388,11 @@ impl Engine {
         Ok(())
     }
 
+    /// A pause requested while the decoder is still opening must survive a reconfiguration.
+    pub fn pause_requested(&self) -> bool {
+        lock(&self.session).as_ref().is_some_and(|s| s.shared.flags().1)
+    }
+
     pub fn pause(&self) {
         if let Some(s) = lock(&self.session).as_ref() {
             s.shared.set_pause(true);

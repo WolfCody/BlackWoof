@@ -36,3 +36,5 @@
 | candidate | game + Symphonia lite | | | | | |
 
 Финальная приёмка: зелёный CI итогового commit, отсутствие регрессий по проверенным сценариям, измерения без заявлений о неподтверждённой экономии и решение владельца о выпуске.
+
+Additional mode isolation acceptance: change Professional -> Gaming while opening, playing and paused; then return to Professional. Try deleting/revoking the current URI before a switch: the old output must not remain active. Check actual supported DAC rate/precision and Flat/off EQ; the 384 kHz/32-bit host fixture is not a claim that the phone supports that output. For the idle Gaming path confirm no Professional callback/ring using external profiling if available; no runtime diagnostics added.
