@@ -65,7 +65,7 @@ final class Platform {
 
     /**
      * One query, made only when the user opens the list or presses refresh: id, title and
-     * artist, one track per line, fields separated by a tab. Null if the query failed.
+     * artist, folder and duration, one track per line, tab separated. Null if the query failed.
      */
     static String queryTracks() {
         Context context = app;

@@ -367,6 +367,8 @@ pub fn render(v: &View) -> String {
             }
             if v.list_len > 0 {
                 line(format!("LIST|{}", v.list_len));
+            } else if !v.query.is_empty() && v.note == Note::None {
+                line(format!("T|{}", pick(lang, "Ничего не найдено", "No matches")));
             }
             line(format!("T|{}", RULE));
             line(format!(

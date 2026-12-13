@@ -30,8 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * press means; this class draws the lines it is given, forwards presses, and runs the few
  * things only an Activity can do (permission dialog, starting the service).
  *
- * Black window, plain text, no animation, no timer: the screen is redrawn only when Rust says
- * something changed (onUiChanged) and when the Activity comes back to the front.
+ * Black window, plain text, no animation. Full rendering is event-driven; only the progress
+ * widget gets a one-second update while the player is visible and playback is active.
  */
 public final class MainActivity extends Activity {
     private static final int REQUEST_AUDIO = 1;

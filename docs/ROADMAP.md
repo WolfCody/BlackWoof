@@ -31,6 +31,6 @@
 - [ ] Проверить Professional на доступном оборудовании, включая поведение при смене выхода, сохраняя f64 и контроль FLAC.
 - [ ] Владелец принимает результаты и решает о выпуске.
 
-Пользовательской перемотки и поиска пока нет. Они не добавляются автоматически: архив не подтверждает их как обязательные пункты исходного плана. Отдельный f32 декодер Gaming — только эксперимент после базовых измерений, не за счёт Professional.
+Пользовательские папки, поиск и перемотка добавлены по отдельному запросу владельца после исходного плана; нужна приёмка на Android. Отдельный f32 декодер Gaming — только эксперимент после базовых измерений, не за счёт Professional.
 
 Folder view, title search and user seek are implemented in the current candidate; device acceptance and long-track seek latency remain open. Indexed seek is not implemented yet. Test folder grouping, search, paused seek, stale gestures, unknown duration and background timer cancellation.

@@ -56,7 +56,8 @@ const DUCK_GAIN: f32 = 0.3;
 pub trait Platform: Send + Sync {
     /// Opens `uri` for reading and returns a detached descriptor (ownership moves to Rust).
     fn open_fd(&self, uri: &str) -> Option<i32>;
-    /// One line per track: `id<TAB>title<TAB>artist`. `None` if the query failed.
+    /// One line per track: `id<TAB>title<TAB>artist<TAB>folder<TAB>duration_ms`.
+    /// `None` if the query failed.
     fn query_tracks(&self) -> Option<String>;
     fn has_audio_permission(&self) -> bool;
     fn display_name(&self, uri: &str) -> Option<String>;
@@ -194,11 +195,11 @@ impl Controller {
                         core.folder = None;
                         Self::rebuild_visible(&mut core);
                     } else {
-                    core.screen = match core.screen {
-                        Screen::EqPresets => Screen::Equalizer,
-                        Screen::Equalizer => Screen::Sound,
-                        _ => Screen::Player,
-                    };
+                        core.screen = match core.screen {
+                            Screen::EqPresets => Screen::Equalizer,
+                            Screen::Equalizer => Screen::Sound,
+                            _ => Screen::Player,
+                        };
                     }
                 }
                 ID_SOUND => core.screen = Screen::Sound,
@@ -228,7 +229,7 @@ impl Controller {
                             core.screen = Screen::Equalizer;
                         }
                         Screen::Sound => out = self.choose_mode(&mut core, row),
-                        Screen::Library if core.library_loading => {},
+                        Screen::Library if core.library_loading || core.library_note == Note::Denied => {},
                         Screen::Library => {
                             if Self::filtered(&core) {
                                 match core.visible.get(row).cloned() {
@@ -273,7 +274,7 @@ impl Controller {
     /// Android asked BLACK WOOF to open an audio file (ACTION_VIEW).
     pub fn open_external(&self, uri: &str) -> i32 {
         let title = self.platform.display_name(uri).map(|n| strip_extension(&n)).unwrap_or_default();
-        let track = Track { uri: uri.to_string(), title, duration_ms: self.platform.duration_ms(uri), ..Track::default() };
+        let track = Track { uri: uri.to_string(), title, ..Track::default() };
         {
             let mut core = self.core();
             core.current = Some(track.clone());
@@ -503,6 +504,7 @@ impl Controller {
                     core.lang,
                 )
             }
+            Screen::Library if core.library_loading || core.library_note == Note::Denied => String::new(),
             Screen::Library if Self::filtered(&core) => match core.visible.get(index) {
                 Some(LibraryRow::Track(i)) => core.playlist.track(*i).map(|t| ui::item_text(t, core.lang)).unwrap_or_default(),
                 Some(LibraryRow::Folder(name, count)) => ui::folder_text(name, *count, core.lang),
@@ -525,7 +527,7 @@ impl Controller {
             Screen::Sound => MODES,
             Screen::Equalizer => BANDS,
             Screen::EqPresets => EQ_PRESETS,
-            Screen::Library if core.library_loading => 0,
+            Screen::Library if core.library_loading || core.library_note == Note::Denied => 0,
             Screen::Library if Self::filtered(core) => core.visible.len(),
             Screen::Player | Screen::Library => core.playlist.len(),
         }
@@ -672,6 +674,7 @@ impl Controller {
         core.screen = Screen::Library;
         if !self.platform.has_audio_permission() {
             core.library_note = Note::Denied;
+            core.library_loaded = false;
             return EFFECT_REQUEST_PERMISSION;
         }
         if refresh || !core.library_loaded { self.load_library(core); }
@@ -708,7 +711,10 @@ impl Controller {
                         core.library_loaded = true;
                         Self::rebuild_visible(&mut core);
                     }
-                    Ok(None) => core.library_note = Note::Denied,
+                    Ok(None) => {
+                        core.library_note = Note::Denied;
+                        core.library_loaded = false;
+                    }
                     Err(_) => core.library_note = Note::Error(ErrorKind::Internal),
                 }
             }
@@ -801,7 +807,7 @@ fn write_last(dir: &Path, track: &Track, position_ms: u64) {
     let _ = storage::save(dir, &last);
 }
 
-/// `id<TAB>title<TAB>artist` per line (see `Platform::query_tracks`).
+/// `id<TAB>title<TAB>artist<TAB>folder<TAB>duration_ms` (older three-field rows accepted).
 fn parse_tracks(text: &str) -> Vec<Track> {
     text.lines()
         .filter_map(|line| {
@@ -961,6 +967,48 @@ mod tests {
         assert_eq!(c.core().current.as_ref().unwrap().uri, "content://media/external/audio/media/1");
         c.click(ID_MUSIC);
         assert_eq!(platform.queries.load(Ordering::SeqCst), 1);
+        c.shutdown();
+    }
+
+    #[test]
+    fn seek_checks_identity_and_keeps_paused_playback_paused() {
+        let _g = lock_fd();
+        let (c, platform) = controller(1_500_000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        c.click(ID_ITEM_BASE);
+        wait_for(&c, State::Playing);
+        let uri = "content://media/external/audio/media/1";
+        assert!(c.progress().ends_with(uri));
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        let before = platform.opens.load(Ordering::SeqCst);
+        assert_eq!(c.seek("content://wrong", 500), 0);
+        assert_eq!(c.seek(uri, -1), 0);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), before);
+        assert_eq!(c.seek(uri, 500), EFFECT_START_SERVICE);
+        wait_for(&c, State::Paused);
+        assert_eq!(c.engine().position_ms(), 17_000);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), before + 1);
+        assert!(c.progress().starts_with("500|1|0|00:17|00:34|"));
+        c.command(CMD_PLAY);
+        wait_for(&c, State::Playing);
+        c.shutdown();
+    }
+
+    #[test]
+    fn seek_of_inactive_track_changes_resume_position_without_opening_audio() {
+        let (c, platform) = controller(1_000);
+        c.core().current = Some(Track {
+            uri: "content://test/last".into(), duration_ms: 60_000, ..Track::default()
+        });
+        assert_eq!(c.seek("content://test/last", 250), 0);
+        assert_eq!(c.core().restore_ms, 15_000);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), 0);
+        assert!(c.progress().starts_with("250|1|0|00:15|01:00|"));
+        c.core().current.as_mut().unwrap().duration_ms = 0;
+        assert_eq!(c.seek("content://test/last", 500), 0);
+        assert_eq!(c.core().restore_ms, 15_000);
         c.shutdown();
     }
 
