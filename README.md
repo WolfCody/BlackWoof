@@ -6,15 +6,17 @@
 
 ## Текущее состояние
 
-В коде реализованы MediaStore, очередь, Previous/Next, Shuffle/Repeat, сохранение последнего трека и позиции, Foreground Service, MediaSession, аудиофокус, Gaming и Professional, эквалайзер и пресеты. Наличие функций в исходниках не означает, что все сценарии проверены на телефоне.
+В коде реализованы MediaStore, очередь, Previous/Next, Shuffle/Repeat, сохранение последнего трека и позиции, Foreground Service, MediaSession, аудиофокус, системная плитка последнего трека, Gaming и Professional, эквалайзер и пресеты. Наличие функций в исходниках не означает, что все сценарии проверены на телефоне.
 
-Последняя проверенная базовая сборка: [CI #49](https://github.com/WolfCody/BlackWoof/actions/runs/48951775263), commit `0ef2f9c`: 102 host tests passed, APK 1,151,616 bytes, native library 1,046,432 bytes, DEX 21,256 bytes. CI проверяет arm64-v8a, minSdk 28, targetSdk 35, четыре разрешения для локальной библиотеки и сервиса (без INTERNET), 16 KB alignment, подпись, 13 JNI exports и JNI_OnLoad, отсутствие Android logging API и политику зависимостей. Repeatability относится только к .so и DEX внутри одного запуска.
+Базовая сборка до оптимизации: [CI #49](https://github.com/WolfCody/BlackWoof/actions/runs/48951775263), commit `0ef2f9c`: 102 host tests passed, APK 1,151,616 bytes, native library 1,046,432 bytes, DEX 21,256 bytes. CI проверяет arm64-v8a, minSdk 28, targetSdk 35, четыре разрешения для локальной библиотеки и сервиса (без INTERNET), 16 KB alignment, подпись, 13 JNI exports и JNI_OnLoad, отсутствие Android logging API и политику зависимостей. Repeatability относится только к .so и DEX внутри одного запуска.
 
-[Stage 7–8: измерения и финальная проверка](docs/STAGE7-8.md). Результаты baseline не относятся к новым изменениям.
+Последняя подтверждённая полная сборка до плитки: [CI #54](https://github.com/WolfCody/BlackWoof/actions/runs/49152845478), 107 тестов, APK 1 159 808 байт. После объединения плитки 108 Rust-тестов прошли в [CI #57](https://github.com/WolfCody/BlackWoof/actions/runs/49153021239), но сборка Java тогда упала. Новые изменения требуют отдельной успешной сборки.
+
+Документация: [дорожная карта и статус](docs/ROADMAP.md), [архитектура](docs/ARCHITECTURE.md), [инструкция пользователя](docs/USER_GUIDE.md), [Stage 7–8](docs/STAGE7-8.md), [плитка](docs/QUICK_SETTINGS.md), [звук](docs/SOUND.md).
 
 ## Сборка и проверки
 
-Сборка выполняется GitHub Actions без Gradle: Rust → `javac` → `d8` → `aapt2` → `zip` → `zipalign` → `apksigner`.
+Сборка выполняется GitHub Actions без Gradle: Rust → `aapt2` (ресурсы и R.java) → `javac` → `d8` → `zip` → `zipalign` → `apksigner`.
 
 Для локального запуска нужны Rust toolchain, Android SDK/NDK и JDK 17+:
 
@@ -32,7 +34,7 @@ ANDROID_HOME=... ANDROID_NDK_HOME=... bash scripts/verify_apk.sh build/BlackWoof
 
 Экран **ЗВУК** (кнопка на главном экране) переключает два режима:
 
-- **Gaming** (по умолчанию): Symphonia → общий вывод Android, 32-бит float. Меньше всего батареи и процессора, пока вы играете.
+- **Gaming** (по умолчанию): Symphonia → общий вывод Android, 32-бит float. Приоритет — меньшая нагрузка во время игр; фактический выигрыш ещё нужно измерить.
 - **Professional** (MAX FLAC 100 / ULTRA HD): эксклюзивный вывод, если устройство позволяет, целочисленные отсчёты, частота файла или родная частота устройства (свой ресемплер rubato только если они различаются), проверка MD5 у FLAC.
 
 Professional сохраняет 16/24/32-bit integer PCM внутри f64-тракта; bit-perfect на границе AAudio зависит от формата, частоты, эксклюзивности и отключённого DSP. Gaming использует float32. Есть 10-полосный эквалайзер: выключен или на нулях он не трогает ни одного сэмпла. Режим и эквалайзер живут только в текущей сессии, как язык и красный цвет.

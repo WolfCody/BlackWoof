@@ -1,0 +1,30 @@
+# BLACK WOOF — архитектура
+
+Android ARM64, minSdk 28, targetSdk 35, package com.dzekiwolf.blackwoof. Rust 1.90.0, NDK 29.0.14206865, JDK 17, build-tools 35.0.0. Никакого Gradle.
+
+## Владение и потоки
+
+| Модуль | Ответственность |
+|---|---|
+| decoder.rs / fd.rs | Владеют дескриптором, потоковое декодирование Symphonia в f64, без обложек |
+| audio_engine.rs | Поток на трек, состояния, pause/stop, замена с join, ограниченное переоткрытие |
+| aaudio.rs | Shared POWER_SAVING Gaming с float/I16; Android FFI; отдельное callback-устройство Professional |
+| ultra.rs / equalizer.rs | f64 DSP, SPSC ring, sinc при несовпадении частот, точный bypass |
+| playback_controller.rs | Очередь, состояние экрана, команды, аудиофокус, сохранение и запуск |
+| playlist.rs / storage.rs | RAM-очередь; единственный файл последнего воспроизведения |
+| ui.rs / media_session.rs | Текстовый протокол и снимки системных кнопок |
+| android_bridge.rs | JNI API v5, 13 экспортов, JNI_OnLoad; защита от unwind |
+| Java MainActivity / Platform | Отрисовка, ContentResolver, разрешения, выдача FD |
+| Java PlayerService / PlaybackTile | Foreground media service, системная MediaSession, аудиофокус и QS; плитка только по действию |
+
+Контроллер не держит core lock при Engine::play_at, поскольку замена ждёт старый поток. Новый playback session публикуется под session lock до чтения наблюдателем. MediaStore опрашивается одним краткоживущим worker по запросу пользователя. Audio callback Professional не выделяет память, не ждёт блокировок и не вызывает JNI. В паузе playback thread ждёт Condvar. UI и плитка обновляются событиями, не таймером.
+
+## Данные и разрешения
+
+Сохраняется только URI, позиция, название и исполнитель в last_playback.txt; temp + fsync + rename. Режим, EQ, язык, цвет, shuffle/repeat в RAM. Ровно четыре uses-permission: FOREGROUND_SERVICE, FOREGROUND_SERVICE_MEDIA_PLAYBACK, READ_MEDIA_AUDIO и READ_EXTERNAL_STORAGE до API 32. BIND_QUICK_SETTINGS_TILE — защита входа в экспортируемый сервис, не новое запрашиваемое разрешение. INTERNET отсутствует.
+
+## Сборка и проверки
+
+Cargo --locked → AAPT2 base resources + R.java → javac → d8 → zip → zipalign 16 KB → apksigner. JNI и динамические зависимости проверяются verify_apk.sh, политика log — xtask. GitHub Actions проверяет host fixtures и повторяемость .so/DEX внутри запуска; это не воспроизводимость APK. Временный ключ вне репозитория, не попадает в артефакты. Не добавлять логирование в приложение ради отладки: использовать внешние ADB-измерения.
+
+Подробности звука: [SOUND.md](SOUND.md), ограничения и приёмка: [ROADMAP.md](ROADMAP.md).

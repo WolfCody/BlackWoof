@@ -271,7 +271,10 @@ impl Controller {
                 CMD_TOGGLE => out = self.toggle(&mut core),
                 CMD_NEXT => out.start = Self::step(&mut core, true),
                 CMD_PREVIOUS => out.start = Self::step(&mut core, false),
-                CMD_STOP => self.engine.stop(),
+                CMD_STOP => {
+                    core.auto_paused = false;
+                    self.engine.stop();
+                }
                 _ => {}
             }
         }
@@ -708,6 +711,7 @@ mod tests {
         wav: Vec<u8>,
         queries: AtomicUsize,
         query_thread: Mutex<Option<std::thread::ThreadId>>,
+        query_gate: Mutex<()>,
     }
 
     impl Platform for FakePlatform {
@@ -718,6 +722,7 @@ mod tests {
         fn query_tracks(&self) -> Option<String> {
             self.queries.fetch_add(1, Ordering::SeqCst);
             *self.query_thread.lock().unwrap() = Some(std::thread::current().id());
+            let _gate = self.query_gate.lock().unwrap();
             Some("1\tOne\tA\n2\tTwo\tB\n".to_string())
         }
         fn has_audio_permission(&self) -> bool {
@@ -763,6 +768,7 @@ mod tests {
             wav: wav_bytes(44_100, 1, frames),
             queries: AtomicUsize::new(0),
             query_thread: Mutex::new(None),
+            query_gate: Mutex::new(()),
         });
         let engine = Engine::new(Arc::new(|_mode| -> Box<dyn Sink> { Box::new(SlowSink { channels: 1 }) }));
         let as_platform: Arc<dyn Platform> = platform.clone();
@@ -793,6 +799,42 @@ mod tests {
         assert_eq!(platform.queries.load(Ordering::SeqCst), 1);
         assert_ne!(*platform.query_thread.lock().unwrap(), Some(std::thread::current().id()));
         assert_eq!(c.item(0), "One — A");
+        c.shutdown();
+    }
+
+    #[test]
+    fn library_refresh_coalesces_and_does_not_reopen_screen_after_back() {
+        let (c, platform) = controller(1_000);
+        let gate = platform.query_gate.lock().unwrap();
+        c.click(ID_MUSIC);
+        assert_eq!(c.item_count(), 0);
+        c.click(ID_REFRESH);
+        c.click(ID_REFRESH);
+        c.click(ID_BACK);
+        assert!(c.screen().contains("K|player"));
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while c.core().library_loading {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(platform.queries.load(Ordering::SeqCst), 1);
+        assert!(c.screen().contains("K|player"));
+        c.shutdown();
+    }
+
+    #[test]
+    fn explicit_pause_during_focus_loss_does_not_auto_resume() {
+        let _g = lock_fd();
+        let (c, _) = controller(1_500_000);
+        assert_eq!(c.open_external("content://test/audio"), EFFECT_START_SERVICE);
+        wait_for(&c, State::Playing);
+        c.on_focus(FOCUS_LOSS_TRANSIENT);
+        wait_for(&c, State::Paused);
+        c.command(CMD_PAUSE);
+        c.on_focus(FOCUS_GAIN);
+        assert!(!c.core().auto_paused);
+        assert_eq!(c.engine().state().0, State::Paused);
         c.shutdown();
     }
 

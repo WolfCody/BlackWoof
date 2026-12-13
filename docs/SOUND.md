@@ -2,8 +2,7 @@
 
 ## Scope
 
-This milestone changes only the sound path and adds two text screens. It is all Rust: no
-Java file is touched. The new screens use the existing line protocol of `ui.rs`
+The original sound milestone changed only the Rust sound path and text screens. Later platform changes (Quick Settings) are separate from the PCM path. The new screens use the existing line protocol of `ui.rs`
 (`K|library` already means "any screen that is not the player", so the Android Back key
 works on them without a Java change).
 
@@ -45,14 +44,14 @@ bit-exact bypass. Profiles remain session-only; nothing new is written to disk.
 ## Signal path
 
 ```
-Gaming:        file -> Symphonia -> f32 -> [equalizer] -> [ducking] -> AAudio shared, float,
-                                                                      POWER_SAVING, file's rate
+Gaming:        file -> Symphonia -> f64 -> [equalizer] -> [ducking]
+                    -> f32 (or I16 fallback) -> AAudio shared, POWER_SAVING, file's rate
 Professional:  file -> Symphonia (+ MD5 check) -> f64 -> [equalizer] -> [ducking]
                     -> [rubato, only if the device's rate differs]
                     -> ring (about 0.5 s) -> data callback -> AAudio exclusive, granted PCM format
 ```
 
-Nothing else is in the path: no dither, no limiter, no resampling in Gaming mode, no
+Gaming reuses the converted chunk across partial AAudio writes; the expected CPU saving is not yet measured. Nothing else is in the path: no dither, no limiter, no resampling in Gaming mode, no
 volume change unless the system ducks.
 
 ### Bit exactness
@@ -79,7 +78,7 @@ What is checked automatically (`cargo test --lib`):
   with the EQ bypassed and unity gain;
 - through the Professional ring and I32 callback, 32-bit samples including the least significant
   bits are written unchanged when the exclusive source-rate format is granted;
-- in CI, real ffmpeg-encoded FLAC (16 and 24 bit, 44.1/96/192 kHz; full-scale noise and
+- in CI, real ffmpeg-encoded FLAC (16/24/32-bit reference fixtures at the rates configured in CI; full-scale noise and
   predictable tones) decodes to the same samples, bit for bit, as ffmpeg's own decoder;
 - equalizer off or flat leaves samples untouched (bit-exact); with a boost, a full-scale tone
   stays inside +-1.0 (the preamp is the measured peak of the combined response).
@@ -137,9 +136,7 @@ without a stored MD5 are not checked.
 ## Validation boundary
 
 CI can check that the code compiles, the host tests pass and the APK has the expected
-contents. It cannot show what a particular phone does with an exclusive stream. **None of
-the Android output code (`aaudio.rs`, the callback, the negotiation against a real HAL) has
-run on a device yet.** The negotiation and the whole sink are tested on the host against a
+contents. It cannot show what a particular phone does with an exclusive stream. **No physical-device acceptance results for the current sound milestone are recorded here.** Earlier Stage 2 MP3/FLAC playback was reported working by the owner. The negotiation and the whole sink are tested on the host against a
 fake device that behaves like the Android cases (a USB DAC, a phone locked at 48 kHz, a
 shared-only device, a device that takes nothing).
 

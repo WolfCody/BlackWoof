@@ -7,7 +7,7 @@ adb get-state >/dev/null
 printf 'BLACK WOOF: %s\n' "$label"
 adb shell getprop ro.build.version.sdk
 adb shell getprop ro.product.cpu.abi
-pid="$(adb shell pidof "$pkg" | tr -d '\r' | awk '{print $1}')"
+pid="$(adb shell pidof "$pkg" | tr -d '\r' | awk '{print $1}')" || pid=""
 if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
     echo "App is not running; open BLACK WOOF first." >&2
     exit 1
