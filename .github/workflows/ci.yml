@@ -79,10 +79,10 @@ jobs:
           mkdir -p fixtures
           ff() { ffmpeg -hide_banner -loglevel error -y "$@"; }
           ff -f lavfi -i "sine=frequency=440:duration=3:sample_rate=44100" -ac 2 fixtures/src_stereo.wav
-          ff -i fixtures/src_stereo.wav -c:a libmp3lame -b:a 128k -id3v2_version 3 -metadata title=Test fixtures/stereo_id3.mp3
-          ff -i fixtures/src_stereo.wav -c:a flac fixtures/stereo.flac
+          ff -i fixtures/src_stereo.wav -c:a libmp3lame -b:a 128k -id3v2_version 3 -metadata title="Тестовая композиция" -metadata artist="DzekiWolf test" fixtures/stereo_id3.mp3
+          ff -i fixtures/src_stereo.wav -c:a flac -metadata title="Тестовая композиция" -metadata artist="DzekiWolf test" fixtures/stereo.flac
           ff -i fixtures/src_stereo.wav -c:a libvorbis -q:a 4 fixtures/stereo.ogg
-          ff -i fixtures/src_stereo.wav -c:a aac -profile:a aac_low -b:a 128k fixtures/stereo_aac.m4a
+          ff -i fixtures/src_stereo.wav -c:a aac -profile:a aac_low -b:a 128k -metadata title="Тестовая композиция" -metadata artist="DzekiWolf test" fixtures/stereo_aac.m4a
           ff -i fixtures/src_stereo.wav -c:a aac -profile:a aac_low -b:a 128k -f adts fixtures/stereo_adts.aac
           ff -i fixtures/src_stereo.wav -c:a alac fixtures/stereo_alac.m4a
           ff -i fixtures/src_stereo.wav -c:a pcm_s16be fixtures/stereo_pcm.aiff

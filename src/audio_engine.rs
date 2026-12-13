@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::decoder::{Decoder, StreamInfo};
+use crate::decoder::{Decoder, StreamInfo, TrackTags};
 use crate::equalizer::{EqControl, Equalizer};
 use crate::error::{Error, ErrorKind};
 
@@ -146,6 +146,9 @@ struct Shared {
     mode: SoundMode,
     /// Where in the track this playback started (restoring a saved position).
     base_ms: u64,
+    /// URI of this specific session; never apply metadata to a different selected track.
+    track_uri: Option<String>,
+    tags: Mutex<Option<TrackTags>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -177,6 +180,8 @@ impl Shared {
             queued: AtomicU64::new(0),
             mode,
             base_ms,
+            track_uri: None,
+            tags: Mutex::new(None),
         }
     }
 
@@ -358,6 +363,10 @@ impl Engine {
     }
 
     pub fn play_at_with_pause(&self, file: File, start_ms: u64, paused: bool) -> Result<(), Error> {
+        self.play_at_with_uri(file, start_ms, paused, None)
+    }
+
+    pub fn play_at_with_uri(&self, file: File, start_ms: u64, paused: bool, uri: Option<String>) -> Result<(), Error> {
         let _serial = lock(&self.serial);
         let previous = lock(&self.session).take();
         if let Some(previous) = previous {
@@ -367,13 +376,15 @@ impl Engine {
             previous.stop_and_join();
         }
         let observer = lock(&self.observer).clone();
-        let shared = Arc::new(Shared::new(
+        let mut shared = Shared::new(
             observer,
             Arc::clone(&self.gain),
             Arc::clone(&self.eq),
             self.mode(),
             start_ms,
-        ));
+        );
+        shared.track_uri = uri;
+        let shared = Arc::new(shared);
         if paused { shared.set_pause(true); }
         let thread_shared = Arc::clone(&shared);
         let factory = Arc::clone(&self.factory);
@@ -386,6 +397,15 @@ impl Engine {
             .map_err(|_| Error::new(ErrorKind::Internal))?;
         *session = Some(Session { shared, handle });
         Ok(())
+    }
+
+    /// Take tags only for the currently published session and matching URI.
+    pub fn take_track_tags(&self, uri: &str) -> Option<TrackTags> {
+        let session = lock(&self.session);
+        let shared = &session.as_ref()?.shared;
+        if shared.track_uri.as_deref() != Some(uri) { return None; }
+        let tags = lock(&shared.tags).take();
+        tags
     }
 
     /// A pause requested while the decoder is still opening must survive a reconfiguration.
@@ -494,6 +514,10 @@ fn play_track(
         return Ok(State::Stopped);
     }
     let info = dec.info();
+    if shared.track_uri.is_some() {
+        let tags = dec.track_tags();
+        if tags.title.is_some() || tags.artist.is_some() { *lock(&shared.tags) = Some(tags); }
+    }
     shared.set_rate(info.sample_rate);
     if start_ms > 0 {
         // Restoring a saved position: a failure only means starting from where we are.
