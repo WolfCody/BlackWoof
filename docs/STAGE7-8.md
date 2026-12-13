@@ -42,3 +42,7 @@ Sequential playback no longer allocates an identity permutation (on ARM64, 8 byt
 - Player: one foreground UI progress callback per second during playback, canceled on pause/hidden screen or drag; no timer in the service or Rust engine.
 - Gaming: AAudio blocking POWER_SAVING writes and full buffer remain. New gate prevents an extra decode/EQ chunk after pause; immutable-chunk conversion cache now survives zero-progress retries. Flat EQ already bypasses sample processing. No spin in paused playback (Condvar), bounded retries and sleeps on output stalls.
 - Seek uses existing cancellable decode-forward; cost depends on distance. Fast indexed seek in Gaming is a future separate experiment. No change to ULTRA HD filter, ring, PCM precision or callback. Hardware measurement required for power claims.
+
+### Symphonia lite — discard-only PCM optimization
+
+Gaming restores positions by decoding forward as before, preserving codec state and packet validation. Completely skipped packets no longer get converted/copied to interleaved f64; the boundary packet still follows the original conversion and sample trimming. Professional uses the original restoration path (including FLAC verification). Tests compare exact surviving PCM for FLAC/WAV at several boundaries, EOF and cancellation, and verify the discarded packet leaves no interleaved samples. This reduces unnecessary work during seeks/resume only, not continuous playback; device latency/CPU/energy impact is not yet measured. No changes to formats, EQ, AAudio, capture policy, permissions, dependencies or UI.

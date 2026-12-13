@@ -493,7 +493,13 @@ fn play_track(
     if start_ms > 0 {
         // Restoring a saved position: a failure only means starting from where we are.
         let frames = start_ms.saturating_mul(u64::from(info.sample_rate)) / 1000;
-        if matches!(dec.skip_frames_until(frames, &|| shared.flags().0), Ok(false)) {
+        let should_stop = || shared.flags().0;
+        let restored = if shared.mode == SoundMode::Gaming {
+            dec.skip_frames_lite_until(frames, &should_stop)
+        } else {
+            dec.skip_frames_until(frames, &should_stop)
+        };
+        if matches!(restored, Ok(false)) {
             return Ok(State::Stopped);
         }
     }
