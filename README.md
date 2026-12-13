@@ -10,7 +10,7 @@
 
 Базовая сборка до оптимизации: [CI #49](https://github.com/WolfCody/BlackWoof/actions/runs/48951775263), commit `0ef2f9c`: 102 host tests passed, APK 1,151,616 bytes, native library 1,046,432 bytes, DEX 21,256 bytes. CI проверяет arm64-v8a, minSdk 28, targetSdk 35, четыре разрешения для локальной библиотеки и сервиса (без INTERNET), 16 KB alignment, подпись, 13 JNI exports и JNI_OnLoad, отсутствие Android logging API и политику зависимостей. Repeatability относится только к .so и DEX внутри одного запуска.
 
-Последняя подтверждённая полная сборка до плитки: [CI #54](https://github.com/WolfCody/BlackWoof/actions/runs/49152845478), 107 тестов, APK 1 159 808 байт. После объединения плитки 108 Rust-тестов прошли в [CI #57](https://github.com/WolfCody/BlackWoof/actions/runs/49153021239), но сборка Java тогда упала. Новые изменения требуют отдельной успешной сборки.
+Последняя подтверждённая полная сборка до плитки: [CI #54](https://github.com/WolfCody/BlackWoof/actions/runs/49152845478), 107 тестов, APK 1 159 808 байт. После объединения плитки 108 Rust-тестов прошли в [CI #57](https://github.com/WolfCody/BlackWoof/actions/runs/49153021239), но сборка Java тогда упала. Исправленная сборка плитки: [CI #59](https://github.com/WolfCody/BlackWoof/actions/runs/49153463465), commit d8c74ec: **108 passed, 0 failed**, APK 1 159 885 байт, .so 1 051 008 байт, DEX 24 496 байт, все проверки APK пройдены. Новые изменения Stage 7–8 требуют отдельной проверки.
 
 Документация: [дорожная карта и статус](docs/ROADMAP.md), [архитектура](docs/ARCHITECTURE.md), [инструкция пользователя](docs/USER_GUIDE.md), [Stage 7–8](docs/STAGE7-8.md), [плитка](docs/QUICK_SETTINGS.md), [звук](docs/SOUND.md).
 

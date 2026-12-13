@@ -20,7 +20,8 @@
 
 - [CI #49](https://github.com/WolfCody/BlackWoof/actions/runs/48951775263): 102 теста, APK 1 151 616 байт.
 - [CI #54](https://github.com/WolfCody/BlackWoof/actions/runs/49152845478): 107 тестов, APK 1 159 808 байт, проверка APK пройдена.
-- [CI #57](https://github.com/WolfCody/BlackWoof/actions/runs/49153021239): 108 тестов, но javac не завершился. Исправления в PR #5; не считать новый APK проверенным до зелёного CI.
+- [CI #57](https://github.com/WolfCody/BlackWoof/actions/runs/49153021239): 108 тестов, но javac не завершился. Исправлено в PR #5.
+- [CI #59](https://github.com/WolfCody/BlackWoof/actions/runs/49153463465), commit d8c74ec: 108 тестов, APK 1 159 885 байт, native 1 051 008 байт, DEX 24 496 байт; все проверки пройдены. Это проверенный кандидат с плиткой, не доказательство устройства и не результат последующих изменений.
 
 ## Что остаётся
 
