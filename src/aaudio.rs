@@ -56,6 +56,7 @@ const USAGE_MEDIA: i32 = 1;
 const CONTENT_TYPE_MUSIC: i32 = 2;
 const STATE_PAUSING: i32 = 5;
 const STATE_STOPPING: i32 = 9;
+const STATE_STOPPED: i32 = 10;
 
 /// Upper bound for one blocking write. The legacy (AudioTrack) path ignores it and blocks
 /// until there is room; the MMAP path honours it. Either way `write_all` copes.
@@ -345,15 +346,15 @@ impl Sink for AAudioSink {
         }
     }
 
-    fn drain(&mut self, should_abort: &dyn Fn() -> bool) {
-        if self.stream.is_null() || !self.started {
-            return;
-        }
+    fn drain(&mut self, should_abort: &dyn Fn() -> bool) -> Result<(), Error> {
+        if should_abort() || !self.started { return Ok(()); }
+        let failed = Error::new(ErrorKind::OutputWrite);
+        if self.stream.is_null() { return Err(failed); }
         // SAFETY: `stream` is a live stream owned by this sink. For an output stream,
         // requestStop lets the data already in the buffer play out before stopping.
         unsafe {
             if AAudioStream_requestStop(self.stream) != OK {
-                return;
+                return Err(failed);
             }
             self.started = false;
             let mut state = AAudioStream_getState(self.stream);
@@ -370,6 +371,11 @@ impl Sink for AAudioSink {
                 } else {
                     state = AAudioStream_getState(self.stream);
                 }
+            }
+            if should_abort() || state == STATE_STOPPED {
+                Ok(())
+            } else {
+                Err(failed)
             }
         }
     }

@@ -730,49 +730,47 @@ impl<D: Device> Sink for UltraSink<D> {
         device_frames * u64::from(o.input.sample_rate) / u64::from(o.granted.rate)
     }
 
-    fn drain(&mut self, should_abort: &dyn Fn() -> bool) {
+    fn drain(&mut self, should_abort: &dyn Fn() -> bool) -> Result<(), Error> {
         let Some(o) = self.open.as_mut() else {
-            return;
+            return Err(Error::new(ErrorKind::OutputWrite));
         };
-        if should_abort() || self.dev.failed() {
-            return;
-        }
+        if should_abort() { return Ok(()); }
+        let failed = Error::new(ErrorKind::OutputWrite);
+        if self.dev.failed() { return Err(failed); }
         if let Some(resample) = o.resample.as_mut() {
-            let _ = resample.flush(&mut o.pending);
+            resample.flush(&mut o.pending)?;
         }
         // Short resampled tracks may produce their first samples only during flush.
         o.flush_pending();
         o.start_requested = true;
-        if o.start_buffered(&mut self.dev, true).is_err() || !o.running {
-            return;
+        o.start_buffered(&mut self.dev, true)?;
+        if !o.running {
+            // No PCM remains (e.g. a seek exactly to EOF).
+            return if o.pipe.level() == 0 && o.pending_left() == 0 {
+                Ok(())
+            } else { Err(failed) };
         }
-        let mut waited = 0u64;
+        let deadline = Instant::now() + Duration::from_millis(DRAIN_MAX_MS);
         loop {
+            if should_abort() { return Ok(()); }
+            if self.dev.failed() { return Err(failed); }
             o.flush_pending();
-            if o.pending_left() == 0 || should_abort() || self.dev.failed() {
-                break;
-            }
+            if o.pending_left() == 0 && o.pipe.level() == 0 { break; }
+            if Instant::now() >= deadline { return Err(failed); }
             thread::sleep(POLL);
-            waited += POLL.as_millis() as u64;
-            if waited > DRAIN_MAX_MS {
-                return;
-            }
         }
-        // Then the ring, then the stream's own buffer.
-        while o.pipe.level() > 0 && !should_abort() && !self.dev.failed() {
-            thread::sleep(POLL);
-            waited += POLL.as_millis() as u64;
-            if waited > DRAIN_MAX_MS {
-                return;
-            }
-        }
+        // The device queue is an estimate, not a hardware timestamp.
         let tail_ms = self.dev.buffered_frames() * 1000 / u64::from(o.granted.rate) + 20;
-        let mut slept = 0;
-        while slept < tail_ms.min(DRAIN_MAX_MS) && !should_abort() {
+        let tail_deadline = Instant::now() + Duration::from_millis(tail_ms.min(DRAIN_MAX_MS));
+        while Instant::now() < tail_deadline {
+            if should_abort() { return Ok(()); }
+            if self.dev.failed() { return Err(failed); }
             thread::sleep(Duration::from_millis(5));
-            slept += 5;
         }
-        o.drained = !should_abort() && !self.dev.failed() && o.pipe.level() == 0 && o.pending_left() == 0;
+        if should_abort() { return Ok(()); }
+        if self.dev.failed() { return Err(failed); }
+        o.drained = true;
+        Ok(())
     }
 
     fn close(&mut self) {
@@ -1662,7 +1660,7 @@ mod tests {
         assert!(!running.load(Ordering::SeqCst));
         assert_eq!(sink.write(&input[input.len()-2..]).unwrap(), 1);
         assert!(running.load(Ordering::SeqCst));
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert_eq!(captured.lock().unwrap().samples, input);
     }
@@ -1678,7 +1676,7 @@ mod tests {
         let input = pattern(200);
         assert_eq!(sink.write(&input).unwrap(), 100);
         assert!(!running.load(Ordering::SeqCst));
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert_eq!(captured.lock().unwrap().samples, input);
     }
@@ -1691,7 +1689,7 @@ mod tests {
         sink.open(stereo(48_000)).unwrap();
         sink.start().unwrap();
         assert_eq!(sink.write(&pattern(200)).unwrap(), 100);
-        sink.drain(&|| true);
+        sink.drain(&|| true).unwrap();
         sink.close();
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
     }
@@ -1707,7 +1705,7 @@ mod tests {
         let input = sine(1_000.0, 44_100.0, 100, 2);
         assert_eq!(sink.write(&input).unwrap(), 100);
         assert!(!running.load(Ordering::SeqCst));
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert_eq!(captured.lock().unwrap().samples.len(), (100u64 * 48_000).div_ceil(44_100) as usize * 2);
     }
@@ -1723,7 +1721,7 @@ mod tests {
         sink.start().expect("start");
         let data = pattern(96_000 * 2); // one second: more than the 0.5 s ring target
         write_all(&mut sink, &data, 2);
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         let c = captured.lock().unwrap();
         assert_eq!(c.format, Some(OutFormat::I32));
@@ -1751,7 +1749,7 @@ mod tests {
             .map(|i| f64::from(source[i % source.len()]) / 2_147_483_648.0)
             .collect();
         write_all(&mut sink, &data, 2);
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
 
         let output = captured.lock().unwrap();
@@ -1778,7 +1776,7 @@ mod tests {
             f64::from(value) / 2_147_483_648.0
         }).collect();
         write_all(&mut sink, &data, 2);
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert_eq!(captured.lock().unwrap().samples, data);
         assert!(sink.open.is_none());
@@ -1846,7 +1844,7 @@ mod tests {
         for piece in input.chunks(2 * 4_096) {
             write_all(&mut sink, piece, 2);
         }
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         let c = captured.lock().unwrap();
         assert_eq!(c.format, Some(OutFormat::I16));
@@ -1881,7 +1879,7 @@ mod tests {
         assert_eq!(captured.lock().unwrap().samples.len(), at_pause, "paused: nothing is played");
         assert_eq!(callbacks.load(Ordering::SeqCst), calls);
         sink.start().unwrap();
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         let c = captured.lock().unwrap();
         assert_eq!(c.samples.len(), data.len(), "everything was played exactly once");
@@ -1905,6 +1903,17 @@ mod tests {
     }
 
     #[test]
+    fn drain_reports_a_disconnected_device() {
+        let dev = FakeDevice::usb_dac();
+        let failed = Arc::clone(&dev.failed);
+        let mut sink = UltraSink::new(dev);
+        sink.open(stereo(48_000)).unwrap();
+        failed.store(true, Ordering::SeqCst);
+        assert_eq!(sink.drain(&|| false).unwrap_err().kind, ErrorKind::OutputWrite);
+        assert!(sink.drain(&|| true).is_ok());
+    }
+
+    #[test]
     fn drain_obeys_the_abort_request() {
         let dev = FakeDevice::usb_dac(); // never started: the ring would never empty
         let mut sink = UltraSink::new(dev);
@@ -1917,7 +1926,7 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
             flag2.store(true, Ordering::SeqCst);
         });
-        sink.drain(&|| flag.load(Ordering::SeqCst));
+        sink.drain(&|| flag.load(Ordering::SeqCst)).unwrap();
         t.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(2), "abort was ignored");
     }
@@ -1945,7 +1954,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(no_progress < 50, "{no_progress} no-progress writes while draining");
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert!(captured.lock().unwrap().samples.len() > 2 * 70_000, "all of it was played");
     }
@@ -1963,7 +1972,7 @@ mod tests {
         sink.start().unwrap();
         let data = pattern(10_000);
         write_all(&mut sink, &data, 1);
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert_eq!(captured.lock().unwrap().samples.len(), data.len());
     }

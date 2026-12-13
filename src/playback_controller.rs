@@ -1082,7 +1082,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(8));
             Ok(samples.len() / self.channels)
         }
-        fn drain(&mut self, _should_abort: &dyn Fn() -> bool) {}
+        fn drain(&mut self, _should_abort: &dyn Fn() -> bool) -> Result<(), Error> { Ok(()) }
         fn close(&mut self) {}
     }
 

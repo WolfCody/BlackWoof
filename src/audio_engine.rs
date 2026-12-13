@@ -55,7 +55,7 @@ pub trait Sink {
         0
     }
     /// Lets buffered audio play out, then stops. Gives up early if `should_abort()` is true.
-    fn drain(&mut self, should_abort: &dyn Fn() -> bool);
+    fn drain(&mut self, should_abort: &dyn Fn() -> bool) -> Result<(), Error>;
     /// Stops at once and releases the output. Safe to call repeatedly.
     fn close(&mut self);
 }
@@ -552,15 +552,18 @@ fn play_track(
     let mut eq = Equalizer::new(Arc::clone(&shared.eq), info.sample_rate, info.channels as usize);
     let mut pb = Playback { started: false, paused: false, reopen_left: MAX_REOPEN };
     let result = pump(shared, &mut dec, &mut *sink, &mut buf, &mut eq, info, &mut pb);
-    if matches!(result, Ok(State::Ended)) {
-        // Natural end: let the buffered tail play out (a stop request cuts it short).
-        sink.drain(&|| shared.flags().0);
-    }
+    let drain_result = if matches!(result, Ok(State::Ended)) {
+        // A failed tail is not a natural end and must not auto-advance.
+        sink.drain(&|| shared.flags().0)
+    } else {
+        Ok(())
+    };
     sink.close();
     // STOP during EOF drain is not a natural end. Never auto-advance in response.
     if matches!(result, Ok(State::Ended)) && shared.flags().0 {
         return Ok(State::Stopped);
     }
+    drain_result?;
     match result {
         // Played to the very end, and the file's own checksum says the audio is not what was
         // encoded: say so after the music, not instead of it.
@@ -733,6 +736,7 @@ mod tests {
     struct Cfg {
         delay_ms: u64,
         hold_drain: bool,
+        fail_drain: bool,
         fail_open: bool,
         panic_open: bool,
         fail_all_writes: bool,
@@ -789,7 +793,7 @@ mod tests {
             Ok(frames)
         }
 
-        fn drain(&mut self, should_abort: &dyn Fn() -> bool) {
+        fn drain(&mut self, should_abort: &dyn Fn() -> bool) -> Result<(), Error> {
             lock(&self.rec).drained = true;
             if self.cfg.hold_drain {
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -797,6 +801,10 @@ mod tests {
                     thread::sleep(Duration::from_millis(2));
                 }
             }
+            if self.cfg.fail_drain {
+                return Err(Error::new(ErrorKind::OutputWrite));
+            }
+            Ok(())
         }
 
         fn close(&mut self) {
@@ -856,6 +864,17 @@ mod tests {
         assert_eq!(got[0].0, "content://old-track");
         assert_eq!(got[0].1.title.as_deref(), Some("Тестовая композиция"));
         assert_eq!(got[0].1.artist.as_deref(), Some("DzekiWolf test"));
+    }
+
+    #[test]
+    fn a_failed_output_tail_is_not_a_natural_end() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { fail_drain: true, ..Cfg::default() });
+        e.play(open_temp(&wav_bytes(44_100, 1, 2000))).unwrap();
+        assert_eq!(wait_final(&e, 5), (State::Failed, Some(ErrorKind::OutputWrite)));
+        assert_eq!(lock(&rec).closes, 1);
+        e.shutdown();
     }
 
     #[test]
