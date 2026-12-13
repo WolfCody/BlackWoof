@@ -137,6 +137,16 @@ impl EqControl {
         *self.lock()
     }
 
+    /// Restore validated user settings without creating any filter or audio output.
+    pub fn restore(&self, mut next: EqSettings) {
+        for gain in &mut next.gains { *gain = (*gain).clamp(MIN_GAIN_DB, MAX_GAIN_DB); }
+        let changed = {
+            let mut current = self.lock();
+            if *current == next { false } else { *current = next; true }
+        };
+        if changed { self.changed(); }
+    }
+
     pub fn toggle(&self) {
         {
             let mut s = self.lock();

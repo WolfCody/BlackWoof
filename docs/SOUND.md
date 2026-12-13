@@ -13,9 +13,8 @@ New dependencies, both pure Rust, both pinned exactly:
   (`realfft`, `rustfft`) are not compiled in. `rust-version` is raised from 1.85 to 1.87
   because rubato needs it (CI uses 1.90.0).
 
-Still true: no `INTERNET`, no logging, no diagnostic counters, nothing persisted except the
-last playback. The sound mode and the equalizer are session-only, like the language and the
-red text colour.
+Still true: no `INTERNET`, no logging, no diagnostic counters, only the last playback and explicit preferences are persisted locally.
+Sound mode, EQ, language, colour, shuffle and repeat are restored at init.
 
 ## Screens
 
@@ -40,7 +39,7 @@ and Podcast. Profiles use restrained gains (within -4..+5 dB), and the existing 
 headroom preamp prevents boosted bands from clipping full-scale single tones. Selecting a
 profile updates the same live DSP controls used by manual band edits; no restart is needed.
 A later manual edit changes its label to Custom. Flat disables processing and preserves the
-bit-exact bypass. Profiles remain session-only; nothing new is written to disk.
+bit-exact bypass. Profiles are restored via their EQ settings; the separate 20-byte settings file is written only on a change.
 
 ## Signal path
 

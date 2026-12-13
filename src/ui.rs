@@ -1,6 +1,5 @@
 //! The text interface, composed in Rust. Java is a thin renderer: it draws the lines below
-//! and reports which button id was pressed. Language and text color live only in the current
-//! session and are never saved.
+//! and reports which button id was pressed. Language and text color are local preferences.
 //!
 //! Screen format, one line per row, fields separated by `|`:
 //!   `S|gray` or `S|red`        text color for the whole screen
@@ -354,6 +353,8 @@ pub fn render(v: &View) -> String {
                 line("T|".to_string());
                 line(format!("T|{}", note));
             }
+            line(format!("T|{}", pick(lang, "Автор: DzekiWolf", "Created by DzekiWolf")));
+            line("T|youtube.com/@dzekiwolf".to_string());
         }
         Screen::Library => {
             line(format!("T|{}", pick(lang, "МУЗЫКА", "MUSIC LIBRARY")));

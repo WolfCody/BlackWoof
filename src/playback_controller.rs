@@ -15,7 +15,7 @@ use crate::error::ErrorKind;
 use crate::fd::take_fd;
 use crate::media_session;
 use crate::playlist::{Playlist, Track};
-use crate::storage::{self, Last};
+use crate::storage::{self, Last, Settings};
 use crate::ui::{
     self, Lang, Note, Screen, View, ID_BACK, ID_EQ, ID_EQ_DOWN1, ID_EQ_DOWN3, ID_EQ_PRESETS,
     ID_EQ_RESET, ID_EQ_TOGGLE, ID_EQ_UP1, ID_EQ_UP3, ID_ITEM_BASE, ID_LANG, ID_MUSIC, ID_NEXT,
@@ -100,6 +100,7 @@ struct Core {
     folder: Option<String>,
     query: String,
     visible: Vec<LibraryRow>,
+    saved_settings: Settings,
 }
 
 #[derive(Default)]
@@ -141,6 +142,7 @@ impl Controller {
                 folder: None,
                 query: String::new(),
                 visible: Vec::new(),
+                saved_settings: Settings::default(),
             })),
         }
     }
@@ -165,6 +167,14 @@ impl Controller {
             core.current = Some(Track { uri: last.uri, title: last.title, artist: last.artist, ..Track::default() });
             core.restore_ms = last.position_ms;
         }
+        let settings = storage::load_settings(&dir).unwrap_or_default();
+        core.lang = if settings.english { Lang::En } else { Lang::Ru };
+        core.red = settings.red;
+        self.engine.set_mode(settings.mode);
+        self.engine.eq().restore(settings.eq);
+        core.playlist.set_shuffle(settings.shuffle);
+        core.playlist.set_repeat(settings.repeat);
+        core.saved_settings = settings;
         core.dir = Some(dir);
     }
 
@@ -254,6 +264,7 @@ impl Controller {
                 }
                 _ => {}
             }
+            self.save_settings_if_changed(&mut core);
         }
         let mut effects = out.effects;
         if let Some((track, at)) = out.start {
@@ -856,6 +867,20 @@ impl Controller {
         }
     }
 
+    /// Only real preference changes write a tiny file. No progress, background timer,
+    /// track change, or ordinary navigation writes preferences.
+    fn save_settings_if_changed(&self, core: &mut Core) {
+        let settings = Settings {
+            english: core.lang == Lang::En, red: core.red, mode: self.engine.mode(),
+            shuffle: core.playlist.shuffle(), repeat: core.playlist.repeat(),
+            eq: self.engine.eq().get(),
+        };
+        if settings == core.saved_settings { return; }
+        if let Some(dir) = core.dir.as_deref() {
+            if storage::save_settings(dir, settings).is_ok() { core.saved_settings = settings; }
+        }
+    }
+
     fn save(&self, core: &Core, position_ms: u64) {
         let (Some(dir), Some(track)) = (core.dir.as_deref(), core.current.as_ref()) else {
             return;
@@ -1014,6 +1039,61 @@ mod tests {
             assert!(Instant::now() < deadline, "library did not load");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn preferences_survive_restart_without_opening_audio_or_library() {
+        let dir = std::env::temp_dir().join(format!("bw-preferences-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(dir.clone());
+        let (c, p) = controller(1_000);
+        c.init(dir.to_str().unwrap());
+        assert!(!dir.join("settings.cfg").exists());
+        c.click(ID_SOUND);
+        assert!(!dir.join("settings.cfg").exists());
+        c.click(ID_ITEM_BASE + 1);
+        c.click(ID_EQ);
+        c.click(ID_EQ_UP3);
+        c.click(ID_BACK);
+        c.click(ID_BACK);
+        c.click(ID_LANG);
+        c.click(ID_RED);
+        c.click(ID_SHUFFLE);
+        c.click(ID_REPEAT);
+        c.click(ID_STREAMER);
+        let stored = storage::load_settings(&dir).unwrap();
+        assert_eq!(stored.mode, SoundMode::Professional);
+        assert_eq!(stored.eq.gains[0], 3);
+        assert!(stored.eq.enabled && stored.english && stored.red && stored.shuffle);
+        assert_eq!(stored.repeat, crate::playlist::Repeat::All);
+        assert_eq!(std::fs::metadata(dir.join("settings.cfg")).unwrap().len(), 20);
+        assert!(!dir.join("settings.cfg.tmp").exists());
+        assert_eq!(p.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(p.queries.load(Ordering::SeqCst), 0);
+        c.shutdown();
+        let (restored, p2) = controller(1_000);
+        restored.init(dir.to_str().unwrap());
+        assert!(restored.core().lang == Lang::En);
+        assert!(restored.core().red);
+        assert!(!restored.core().streamer);
+        assert!(restored.core().playlist.shuffle());
+        assert_eq!(restored.core().playlist.repeat(), stored.repeat);
+        assert_eq!(restored.engine.mode(), stored.mode);
+        assert_eq!(restored.engine.eq().get(), stored.eq);
+        assert_eq!(restored.engine.state().0, State::Idle);
+        assert_eq!(p2.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(p2.queries.load(Ordering::SeqCst), 0);
+        restored.shutdown();
+        std::fs::write(dir.join("settings.cfg"), b"broken").unwrap();
+        let (fallback, _) = controller(1_000);
+        fallback.init(dir.to_str().unwrap());
+        assert_eq!(fallback.engine.mode(), SoundMode::Gaming);
+        assert_eq!(fallback.engine.eq().get(), crate::equalizer::EqSettings::FLAT);
+        assert!(!fallback.core().red);
+        fallback.shutdown();
     }
 
     #[test]

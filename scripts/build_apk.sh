@@ -23,8 +23,8 @@ BUILD_TOOLS_VERSION="${BUILD_TOOLS_VERSION:-35.0.0}"
 PLATFORM_API="${PLATFORM_API:-35}"
 MIN_SDK=28
 TARGET_SDK=35
-VERSION_CODE=4
-VERSION_NAME="0.4.0-sound"
+VERSION_CODE=5
+VERSION_NAME="1.0.0-rc1"
 TARGET="aarch64-linux-android"
 APK_NAME="BlackWoof-stage2"
 LIB="libblackwoof.so"
@@ -153,6 +153,10 @@ case "$SIGN_DIR" in
 esac
 KS="$SIGN_DIR/signing.jks"
 KEY_ALIAS="${KEY_ALIAS:-blackwoof}"
+if [ "${RELEASE_SIGNING:-0}" = 1 ]; then
+  : "${KEYSTORE_B64:?Release requires a permanent keystore}"
+  : "${KEYSTORE_PASS:?Release requires a keystore password}"
+fi
 if [ -n "${KEYSTORE_B64:-}" ]; then
   [ -n "${KEYSTORE_PASS:-}" ] || { echo "ERROR: KEYSTORE_PASS is required together with KEYSTORE_B64"; exit 1; }
   ( umask 077; printf '%s' "$KEYSTORE_B64" | base64 -d > "$KS" )
