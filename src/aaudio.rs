@@ -24,7 +24,7 @@ use std::os::raw::{c_char, c_int};
 use crate::audio_engine::{f64_to_i16, Sink};
 use crate::decoder::StreamInfo;
 use crate::error::{Error, ErrorKind};
-use crate::ultra::{Device, EdgeSignal, Feeder, Granted, OutFormat, Request};
+use crate::ultra::{Device, EdgeSignal, Feeder, Granted, OutFormat, Pipe, Request};
 use std::time::{Duration, Instant};
 
 #[repr(C)]
@@ -528,6 +528,9 @@ impl Device for AAudioDevice {
         if !self.stream.is_null() {
             self.discard();
         }
+        // A rejected candidate may have reported a disconnect. Its callbacks have stopped
+        // after close; do not carry the failure into the next negotiation attempt.
+        if let Some(flags) = &self.flags { flags.failed.store(false, Ordering::Release); }
         // SAFETY: plain NDK calls. The builder is deleted on every path. The user data pointers
         // (`feeder`, `flags_raw`) stay valid until `close`, which runs after the stream is
         // closed. A stream is stored in `self` only after it passed every check below.
@@ -603,6 +606,15 @@ impl Device for AAudioDevice {
             self.started = false;
             Some(Granted { rate: rate as u32, format, exclusive })
         }
+    }
+
+    fn prepare_ring(&mut self, frames: usize, channels: usize) -> Option<Pipe> {
+        if self.stream.is_null() || self.feeder.is_null() || self.started || self.failed() {
+            return None;
+        }
+        // SAFETY: negotiation has finished and the stream has never started, so its
+        // data callback cannot be running. Keep the boxed feeder's address unchanged.
+        Some(unsafe { (*self.feeder).prepare_ring(frames, channels) })
     }
 
     fn discard(&mut self) {

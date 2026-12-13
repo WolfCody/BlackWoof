@@ -46,8 +46,8 @@ pub const FILL_MS: usize = 500;
 /// need game-like startup latency; the existing 500 ms steady-state limit is unchanged.
 const PRIME_MS: usize = 200;
 const EDGE_MS: usize = 5;
-/// The ring can hold the fill target at the highest supported rate plus one write.
-const RING_FRAMES: usize = MAX_RATE as usize * FILL_MS / 1000 + 32_768;
+/// Ring capacity in frames is based on the actual device grant, not the source rate.
+fn fill_frames(rate: u32) -> usize { (rate as usize * FILL_MS / 1000).max(1) }
 /// The callback converts in pieces of at most this many frames (its scratch buffer).
 const SCRATCH_FRAMES: usize = 4096;
 /// Input frames per resampler call.
@@ -198,6 +198,15 @@ impl Pipe {
 }
 
 impl Feeder {
+    /// Replace the empty negotiation ring before the stream's first start. The callback
+    /// user-data address, format, scratch and edge ramp do not change.
+    pub fn prepare_ring(&mut self, frames: usize, channels: usize) -> Pipe {
+        let capacity = frames * channels;
+        let (producer, consumer) = RingBuffer::new(capacity);
+        self.consumer = consumer;
+        Pipe { producer, capacity, channels }
+    }
+
     /// Called once the stream's format is known and before it starts (allocates).
     pub fn configure(&mut self, format: OutFormat, channels: usize) {
         self.format = format;
@@ -340,6 +349,8 @@ pub trait Device {
     /// One attempt to open a stream. On success the stream is open but not started, and the
     /// feeder has been configured for what was granted.
     fn try_open(&mut self, request: &Request) -> Option<Granted>;
+    /// Install the final ring after negotiation, strictly before the first start.
+    fn prepare_ring(&mut self, frames: usize, channels: usize) -> Option<Pipe>;
     /// Closes the stream of the last successful `try_open`; the feeder stays for the next try.
     fn discard(&mut self);
     fn start(&mut self) -> bool;
@@ -549,7 +560,7 @@ struct Open {
 impl Open {
     /// Samples the ring may hold: `FILL_MS` of the device's rate.
     fn target(&self) -> usize {
-        self.granted.rate as usize * FILL_MS / 1000 * self.input.channels as usize
+        fill_frames(self.granted.rate) * self.input.channels as usize
     }
 
     /// Pushes as much of `pending` as the ring takes.
@@ -618,9 +629,19 @@ impl<D: Device> Sink for UltraSink<D> {
     fn open(&mut self, info: StreamInfo) -> Result<(), Error> {
         self.close();
         let channels = info.channels as usize;
-        let (pipe, feeder) = ring(RING_FRAMES, channels);
+        if !(1..=2).contains(&channels) || info.sample_rate == 0 || info.sample_rate > MAX_RATE {
+            return Err(Error::new(ErrorKind::OutputOpen));
+        }
+        // AAudio needs a stable callback object during negotiation, but no PCM is
+        // produced until the granted stream is known. Avoid the maximum-rate allocation.
+        let (placeholder, feeder) = ring(1, channels);
         self.dev.attach(feeder);
+        drop(placeholder);
         let Some(granted) = negotiate(info, &mut self.dev) else {
+            self.dev.close();
+            return Err(Error::new(ErrorKind::OutputOpen));
+        };
+        let Some(pipe) = self.dev.prepare_ring(fill_frames(granted.rate), channels) else {
             self.dev.close();
             return Err(Error::new(ErrorKind::OutputOpen));
         };
@@ -1176,6 +1197,11 @@ mod tests {
             Some(granted)
         }
 
+        fn prepare_ring(&mut self, frames: usize, channels: usize) -> Option<Pipe> {
+            if self.runner.is_some() || self.granted.is_none() { return None; }
+            Some(self.feeder.as_mut()?.prepare_ring(frames, channels))
+        }
+
         fn discard(&mut self) {
             self.granted = None;
         }
@@ -1388,6 +1414,39 @@ mod tests {
     }
 
     #[test]
+    fn ring_capacity_tracks_granted_rate_and_channel_count() {
+        for (source, rate, channels) in [(44_100, 48_000, 2), (96_000, 96_000, 1), (384_000, 384_000, 2)] {
+            let dev = FakeDevice::new(vec![rate], rate, OutFormat::I32, true, false, false);
+            let mut sink = UltraSink::new(dev);
+            let mut info = stereo(source);
+            info.channels = channels;
+            sink.open(info).unwrap();
+            let o = sink.open.as_ref().unwrap();
+            assert_eq!(o.granted.rate, rate);
+            assert_eq!(o.pipe.capacity, fill_frames(rate) * channels as usize);
+            assert_eq!(o.pipe.capacity, o.target());
+            assert_eq!(o.pipe.level(), 0);
+            sink.close();
+        }
+    }
+
+    #[test]
+    fn resizing_negotiation_ring_keeps_configured_feeder_and_exact_pcm() {
+        let (_placeholder, mut feeder) = ring(1, 2);
+        feeder.configure(OutFormat::I32, 2);
+        let mut pipe = feeder.prepare_ring(4, 2);
+        let pcm = pattern(8);
+        assert_eq!(pipe.push(&pcm, 8), 8);
+        assert_eq!(feeder.format, OutFormat::I32);
+        assert_eq!(feeder.channels, 2);
+        assert_eq!(pipe.level(), 8);
+        let mut out = [0.0; 8];
+        assert_eq!(feeder.consumer.pop_partial_slice(&mut out).0.len(), 8);
+        assert_eq!(out.as_slice(), pcm.as_slice());
+        assert_eq!(pipe.level(), 0);
+    }
+
+    #[test]
     fn a_device_that_takes_nothing_gives_none() {
         struct Dead;
         impl Device for Dead {
@@ -1395,6 +1454,7 @@ mod tests {
             fn try_open(&mut self, _: &Request) -> Option<Granted> {
                 None
             }
+            fn prepare_ring(&mut self, _: usize, _: usize) -> Option<Pipe> { None }
             fn discard(&mut self) {}
             fn start(&mut self) -> bool {
                 false

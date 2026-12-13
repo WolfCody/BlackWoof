@@ -184,3 +184,7 @@ Band gains in dB (31.5, 63, 125, 250, 500 Hz, 1, 2, 4, 8, 16 kHz):
 | Deep / Wave | 5 | 4 | 1 | -2 | -1 | 0 | 1 | 0 | -2 | -3 |
 
 Deep / Wave is a suggested voicing inspired by the owner's description of Forsch — Before, not a measured track-specific correction. Lo-Fi adds warmth without artificial crackle; Punk emphasizes guitars and vocals; Deep / Wave emphasizes sub-bass relative to low mids and treble. No stereo widening, reverb, new filters or dependencies; perceived space comes from the source recording. Existing preset indices and the 20-byte settings format are unchanged.
+
+### Granted-rate ring allocation
+
+Professional negotiation uses a one-frame placeholder ring until the actual device rate is known. Before the first callback start, it installs a ring holding 500 ms of interleaved f64 PCM at the granted rate; the callback object and edge ramp remain intact. Stereo 48 kHz ring storage is 384,000 bytes versus the old 3,596,288 bytes (384 kHz plus 32,768 frames). This is a buffer allocation comparison, not a measured process RSS or battery saving. The 200 ms prime target, 500 ms steady fill, precision, negotiation preferences, callback behavior and resampling are unchanged. A failed candidate's disconnect flag is reset only before another open attempt, after its stream has closed. Host and physical-device validation remain distinct.
