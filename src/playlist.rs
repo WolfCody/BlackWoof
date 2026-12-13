@@ -55,6 +55,19 @@ impl Playlist {
         self.tracks.get(index)
     }
 
+    /// Correct metadata for a known URI without rebuilding shuffle order or selecting a row.
+    pub fn update_tags(&mut self, uri: &str, title: Option<&str>, artist: Option<&str>) -> bool {
+        let Some(track) = self.tracks.iter_mut().find(|t| t.uri == uri) else { return false; };
+        let mut changed = false;
+        if let Some(title) = title {
+            if track.title != title { track.title = title.to_owned(); changed = true; }
+        }
+        if let Some(artist) = artist {
+            if track.artist != artist { track.artist = artist.to_owned(); changed = true; }
+        }
+        changed
+    }
+
     pub fn shuffle(&self) -> bool {
         self.shuffle
     }

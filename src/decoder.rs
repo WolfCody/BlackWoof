@@ -18,7 +18,7 @@ use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardTag, Tag};
 use symphonia::default::{get_codecs, get_probe};
 
 use crate::error::{Error, ErrorKind};
@@ -38,6 +38,37 @@ pub struct StreamInfo {
     pub channels: u32,
     /// Source precision reported by the decoder/container; None means it is unknown.
     pub bits_per_sample: Option<u32>,
+}
+
+/// Only the two text fields the player needs. No pictures or additional disk reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackTags {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+}
+
+fn tag_text(value: &str) -> Option<String> {
+    let text: String = value.trim().chars().take(512)
+        .map(|c| if c.is_control() || c == '|' { ' ' } else { c }).collect();
+    let text = text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("<unknown>") { None }
+    else { Some(text.to_owned()) }
+}
+
+impl TrackTags {
+    fn merge_tags(&mut self, tags: &[Tag]) {
+        let mut title = None;
+        let mut artist = None;
+        for tag in tags {
+            match &tag.std {
+                Some(StandardTag::TrackTitle(value)) if title.is_none() => title = tag_text(value.as_str()),
+                Some(StandardTag::Artist(value)) if artist.is_none() => artist = tag_text(value.as_str()),
+                _ => {}
+            }
+        }
+        if title.is_some() { self.title = title; }
+        if artist.is_some() { self.artist = artist; }
+    }
 }
 
 enum Step {
@@ -129,6 +160,22 @@ impl Decoder {
             }
             Step::End => Err(Error::new(ErrorKind::NoAudio)),
         }
+    }
+
+    /// Read metadata already parsed by the probe/first packet, once per playback.
+    pub fn track_tags(&mut self) -> TrackTags {
+        let mut result = TrackTags::default();
+        let mut meta = self.format.metadata();
+        while let Some(revision) = meta.current() {
+            result.merge_tags(&revision.media.tags);
+            for track in &revision.per_track {
+                if track.track_id == u64::from(self.track_id) {
+                    result.merge_tags(&track.metadata.tags);
+                }
+            }
+            if meta.pop().is_none() { break; }
+        }
+        result
     }
 
     /// Stream format. Valid after `open`.
@@ -686,6 +733,32 @@ mod tests {
     }
 
     /// Lossless containers must preserve the reference PCM, not just produce audible samples.
+    #[test]
+    fn embedded_title_and_artist_are_read_without_extra_file_open() {
+        let Some(dir) = std::env::var_os("BW_FIXTURES") else { return; };
+        let dir = std::path::PathBuf::from(dir);
+        let _g = lock_fd();
+        for name in ["stereo_id3.mp3", "stereo.flac", "stereo_aac.m4a"] {
+            let mut dec = Decoder::open(File::open(dir.join(name)).unwrap()).unwrap();
+            assert_eq!(dec.track_tags(), TrackTags {
+                title: Some("Тестовая композиция".into()),
+                artist: Some("DzekiWolf test".into()),
+            }, "{name}");
+            let (samples, error) = drain(&mut dec);
+            assert!(error.is_none() && !samples.is_empty(), "{name}");
+        }
+        let mut dec = Decoder::open(open_temp(&wav_bytes(44_100, 1, 2000))).unwrap();
+        assert_eq!(dec.track_tags(), TrackTags::default());
+    }
+
+    #[test]
+    fn tag_text_rejects_placeholders_and_bounds_malformed_text() {
+        assert_eq!(tag_text(" <unknown> "), None);
+        assert_eq!(tag_text(" \n\t "), None);
+        assert_eq!(tag_text("Музыка\n|тест"), Some("Музыка  тест".into()));
+        assert_eq!(tag_text(&"я".repeat(2000)).unwrap().chars().count(), 512);
+    }
+
     #[test]
     fn additional_lossless_formats_are_sample_exact_when_available() {
         let Some(dir) = std::env::var_os("BW_FIXTURES") else { return; };

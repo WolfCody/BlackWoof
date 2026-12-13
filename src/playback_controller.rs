@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::audio_engine::{Engine, State};
+use crate::decoder::TrackTags;
 use std::collections::BTreeMap;
 use crate::equalizer::{EqPreset, BANDS};
 use crate::error::ErrorKind;
@@ -399,6 +400,15 @@ impl Controller {
         let mut followup = None;
         {
             let mut core = self.core();
+            if matches!(state, State::Playing | State::Paused | State::Ended | State::Failed) {
+                if let Some(uri) = core.current.as_ref().map(|track| track.uri.clone()) {
+                    if let Some(tags) = self.engine.take_track_tags(&uri) {
+                        if Self::apply_tags(&mut core, &uri, &tags) && state == State::Playing {
+                            self.save(&core, self.engine.position_ms());
+                        }
+                    }
+                }
+            }
             match state {
                 State::Playing => self.push_session(&core, state),
                 State::Paused => {
@@ -828,7 +838,7 @@ impl Controller {
                 return 0;
             }
         };
-        if let Err(e) = self.engine.play_at_with_pause(file, start_ms, paused) {
+        if let Err(e) = self.engine.play_at_with_uri(file, start_ms, paused, Some(track.uri.clone())) {
             self.set_note(Note::Error(e.kind));
             return 0;
         }
@@ -844,6 +854,21 @@ impl Controller {
         }
         if !paused { self.platform.request_focus(); }
         EFFECT_START_SERVICE
+    }
+
+    fn apply_tags(core: &mut Core, uri: &str, tags: &TrackTags) -> bool {
+        let Some(track) = core.current.as_mut() else { return false; };
+        if track.uri != uri { return false; }
+        let mut changed = false;
+        if let Some(title) = &tags.title {
+            if track.title != *title { track.title.clone_from(title); changed = true; }
+        }
+        if let Some(artist) = &tags.artist {
+            if track.artist != *artist { track.artist.clone_from(artist); changed = true; }
+        }
+        let row_changed = core.playlist.update_tags(uri, tags.title.as_deref(), tags.artist.as_deref());
+        if row_changed && Self::filtered(core) { Self::rebuild_visible(core); }
+        changed
     }
 
     fn set_note(&self, note: Note) {
@@ -1044,6 +1069,27 @@ mod tests {
             assert!(Instant::now() < deadline, "library did not load");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn recovered_tags_update_current_track_and_queue_without_changing_selection() {
+        let (c, p) = controller(1000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        let mut core = c.core();
+        core.current = core.playlist.select(0).cloned();
+        let uri = core.current.as_ref().unwrap().uri.clone();
+        let tags = TrackTags { title: Some("Новое название".into()), artist: Some("Исполнитель".into()) };
+        assert!(!Controller::apply_tags(&mut core, "content://different", &tags));
+        assert!(Controller::apply_tags(&mut core, &uri, &tags));
+        assert_eq!(core.current.as_ref().unwrap().title, "Новое название");
+        assert_eq!(core.playlist.current().unwrap().artist, "Исполнитель");
+        assert_eq!(core.playlist.current().unwrap().uri, uri);
+        assert!(!Controller::apply_tags(&mut core, &uri, &TrackTags::default()));
+        assert_eq!(core.current.as_ref().unwrap().title, "Новое название");
+        assert_eq!(p.opens.load(Ordering::SeqCst), 0);
+        drop(core);
+        c.shutdown();
     }
 
     #[test]
