@@ -20,7 +20,7 @@ use crate::ui::{
     self, Lang, Note, Screen, View, ID_BACK, ID_EQ, ID_EQ_DOWN1, ID_EQ_DOWN3, ID_EQ_PRESETS,
     ID_EQ_RESET, ID_EQ_TOGGLE, ID_EQ_UP1, ID_EQ_UP3, ID_ITEM_BASE, ID_LANG, ID_MUSIC, ID_NEXT,
     ID_PLAY_PAUSE, ID_PREV, ID_RED, ID_REFRESH, ID_REPEAT, ID_SHUFFLE, ID_SOUND, EQ_PRESETS, MODES,
-    ID_FOLDERS, ID_CLEAR_SEARCH,
+    ID_FOLDERS, ID_CLEAR_SEARCH, ID_STREAMER,
 };
 
 /// Effects returned to Java: things only an Activity or Service can do.
@@ -62,6 +62,7 @@ pub trait Platform: Send + Sync {
     fn has_audio_permission(&self) -> bool;
     fn display_name(&self, uri: &str) -> Option<String>;
     fn duration_ms(&self, _uri: &str) -> u64 { 0 }
+    fn set_streamer(&self, _enabled: bool) -> bool { false }
     fn show_session(&self, state: i32, title: &str, artist: &str, actions: i32);
     fn stop_service(&self);
     fn request_focus(&self);
@@ -95,6 +96,7 @@ struct Core {
     library_note: Note,
     library_loaded: bool,
     folders: bool,
+    streamer: bool,
     folder: Option<String>,
     query: String,
     visible: Vec<LibraryRow>,
@@ -106,6 +108,7 @@ struct Outcome {
     effects: i32,
     /// The track is restarted only to apply another sound mode and was paused: pause it again.
     pause_after: bool,
+    reconfigure: bool,
 }
 
 pub struct Controller {
@@ -134,6 +137,7 @@ impl Controller {
                 library_note: Note::None,
                 library_loaded: false,
                 folders: false,
+                streamer: false,
                 folder: None,
                 query: String::new(),
                 visible: Vec::new(),
@@ -168,6 +172,7 @@ impl Controller {
 
     /// A button or list row was pressed. Returns effects for Java.
     pub fn click(&self, id: i32) -> i32 {
+        if id == ID_STREAMER { return self.toggle_streamer(); }
         let mut out = Outcome::default();
         {
             let mut core = self.core();
@@ -252,7 +257,17 @@ impl Controller {
         }
         let mut effects = out.effects;
         if let Some((track, at)) = out.start {
-            effects |= self.start_with_pause(track, at, out.pause_after);
+            if out.reconfigure {
+                // Drop the previous path even if the replacement URI cannot be opened.
+                // In particular, Gaming must never leave an old ULTRA callback running.
+                self.engine.close_for_reconfigure();
+            }
+            let started = self.start_with_pause(track, at, out.pause_after);
+            if out.reconfigure && started == 0 {
+                self.platform.stop_service();
+                self.platform.abandon_focus();
+            }
+            effects |= started;
         }
         self.platform.ui_changed();
         effects
@@ -263,9 +278,15 @@ impl Controller {
         {
             let mut core = self.core();
             if granted {
-                self.load_library(&mut core);
+                // A startup grant must not scan the library or open an audio file.
+                // Only a visible library that requested permission needs the worker now.
+                if core.screen == Screen::Library {
+                    self.load_library(&mut core);
+                }
             } else {
                 core.library_note = Note::Denied;
+                core.library_loaded = false;
+                core.visible = Vec::new();
             }
         }
         self.platform.ui_changed();
@@ -477,6 +498,7 @@ impl Controller {
             note: if core.screen == Screen::Library { core.library_note } else { core.note },
             list_len: Self::rows(&core),
             folders: core.folders,
+            streamer: core.streamer,
             folder: core.folder.as_deref(),
             query: &core.query,
             mode: self.engine.mode(),
@@ -533,6 +555,40 @@ impl Controller {
         }
     }
 
+    /// Session-only. Recreate the current stream so the policy also applies mid-track.
+    /// If re-opening fails, never keep the old unprotected stream running.
+    fn toggle_streamer(&self) -> i32 {
+        let restart = {
+            let mut core = self.core();
+            let enabled = !core.streamer;
+            if !self.platform.set_streamer(enabled) {
+                core.note = Note::CaptureUnavailable;
+                drop(core);
+                self.platform.ui_changed();
+                return 0;
+            }
+            core.streamer = enabled;
+            core.note = Note::None;
+            let state = self.engine.state().0;
+            if state.is_active() {
+                let at = self.position(&core);
+                core.restore_ms = at;
+                core.current.clone().map(|track| (track, at, state == State::Paused || core.auto_paused))
+            } else { None }
+        };
+        let mut effects = 0;
+        if let Some((track, at, paused)) = restart {
+            self.engine.close_for_reconfigure();
+            effects = self.start_with_pause(track, at, paused);
+            if effects == 0 {
+                self.platform.stop_service();
+                self.platform.abandon_focus();
+            }
+        }
+        self.platform.ui_changed();
+        effects
+    }
+
     fn filtered(core: &Core) -> bool {
         core.folders || !core.query.is_empty()
     }
@@ -546,7 +602,8 @@ impl Controller {
         let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
         for i in 0..core.playlist.len() {
             let Some(track) = core.playlist.track(i) else { continue };
-            if !query.is_empty() && !track.title.to_lowercase().contains(&query) { continue; }
+            if !query.is_empty() && !track.title.to_lowercase().contains(&query)
+                && !track.artist.to_lowercase().contains(&query) { continue; }
             if core.folders {
                 if let Some(folder) = &core.folder {
                     if &track.folder != folder { continue; }
@@ -643,11 +700,17 @@ impl Controller {
         self.engine.set_mode(mode);
         let state = self.engine.state().0;
         match (&core.current, state) {
-            (Some(track), State::Playing | State::Paused) => Outcome {
-                start: Some((track.clone(), self.engine.position_ms())),
-                pause_after: state == State::Paused,
-                ..Outcome::default()
-            },
+            (Some(track), State::Opening | State::Playing | State::Paused) => {
+                let track = track.clone();
+                let at = self.engine.position_ms();
+                core.restore_ms = at;
+                Outcome {
+                    start: Some((track, at)),
+                    pause_after: state == State::Paused || self.engine.pause_requested(),
+                    reconfigure: true,
+                    ..Outcome::default()
+                }
+            }
             _ => Outcome::default(),
         }
     }
@@ -715,7 +778,10 @@ impl Controller {
                         core.library_note = Note::Denied;
                         core.library_loaded = false;
                     }
-                    Err(_) => core.library_note = Note::Error(ErrorKind::Internal),
+                    Err(_) => {
+                        core.library_note = Note::Error(ErrorKind::Internal);
+                        core.library_loaded = false;
+                    }
                 }
             }
             drop(core);
@@ -723,6 +789,7 @@ impl Controller {
         });
         if worker.is_err() {
             core.library_loading = false;
+            core.library_loaded = false;
             core.library_note = Note::Error(ErrorKind::Internal);
         }
     }
@@ -858,11 +925,15 @@ mod tests {
         queries: AtomicUsize,
         query_thread: Mutex<Option<std::thread::ThreadId>>,
         query_gate: Mutex<()>,
+        capture_supported: std::sync::atomic::AtomicBool,
+        capture_enabled: std::sync::atomic::AtomicBool,
+        refuse_open: std::sync::atomic::AtomicBool,
     }
 
     impl Platform for FakePlatform {
         fn open_fd(&self, _uri: &str) -> Option<i32> {
             self.opens.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_open.load(Ordering::SeqCst) { return None; }
             Some(open_temp(&self.wav).into_raw_fd())
         }
         fn query_tracks(&self) -> Option<String> {
@@ -876,6 +947,11 @@ mod tests {
         }
         fn display_name(&self, _uri: &str) -> Option<String> {
             None
+        }
+        fn set_streamer(&self, enabled: bool) -> bool {
+            if !self.capture_supported.load(Ordering::SeqCst) { return false; }
+            self.capture_enabled.store(enabled, Ordering::SeqCst);
+            true
         }
         fn show_session(&self, _state: i32, _title: &str, _artist: &str, _actions: i32) {}
         fn stop_service(&self) {}
@@ -915,6 +991,9 @@ mod tests {
             queries: AtomicUsize::new(0),
             query_thread: Mutex::new(None),
             query_gate: Mutex::new(()),
+            capture_supported: std::sync::atomic::AtomicBool::new(true),
+            capture_enabled: std::sync::atomic::AtomicBool::new(false),
+            refuse_open: std::sync::atomic::AtomicBool::new(false),
         });
         let engine = Engine::new(Arc::new(|_mode| -> Box<dyn Sink> { Box::new(SlowSink { channels: 1 }) }));
         let as_platform: Arc<dyn Platform> = platform.clone();
@@ -935,6 +1014,77 @@ mod tests {
             assert!(Instant::now() < deadline, "library did not load");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn streamer_is_session_only_and_unsupported_never_claims_enabled() {
+        let (c, p) = controller(1_000);
+        assert!(!c.core().streamer);
+        p.capture_supported.store(false, Ordering::SeqCst);
+        assert_eq!(c.click(ID_STREAMER), 0);
+        assert!(!c.core().streamer);
+        assert!(c.core().note == Note::CaptureUnavailable);
+        p.capture_supported.store(true, Ordering::SeqCst);
+        assert_eq!(c.click(ID_STREAMER), 0);
+        assert!(c.core().streamer);
+        assert!(p.capture_enabled.load(Ordering::SeqCst));
+        assert_eq!(p.opens.load(Ordering::SeqCst), 0);
+        c.click(ID_STREAMER);
+        assert!(!p.capture_enabled.load(Ordering::SeqCst));
+        c.shutdown();
+    }
+
+    #[test]
+    fn streamer_reopens_paused_track_without_resuming_it() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        c.open_external("content://test/audio");
+        wait_for(&c, State::Playing);
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        let at = c.engine().position_ms();
+        let before = p.opens.load(Ordering::SeqCst);
+        assert_eq!(c.click(ID_STREAMER), EFFECT_START_SERVICE);
+        wait_for(&c, State::Paused);
+        assert_eq!(c.engine().position_ms(), at);
+        assert_eq!(p.opens.load(Ordering::SeqCst), before + 1);
+        assert!(p.capture_enabled.load(Ordering::SeqCst));
+        c.shutdown();
+    }
+
+    #[test]
+    fn startup_permission_grant_is_lazy_and_never_opens_audio() {
+        let (c, p) = controller(1_000);
+        c.permission_result(true);
+        assert!(!c.core().library_loading);
+        assert!(!c.core().library_loaded);
+        assert_eq!(p.queries.load(Ordering::SeqCst), 0);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 0);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        assert_eq!(p.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 0);
+        c.click(ID_BACK);
+        c.permission_result(false);
+        assert!(!c.core().library_loaded);
+        assert!(c.core().library_note == Note::Denied);
+        assert_eq!(p.queries.load(Ordering::SeqCst), 1);
+        c.shutdown();
+    }
+
+    #[test]
+    fn permission_granted_in_library_starts_only_one_query() {
+        let (c, p) = controller(1_000);
+        let gate = p.query_gate.lock().unwrap();
+        c.core().screen = Screen::Library;
+        c.permission_result(true);
+        c.permission_result(true);
+        assert!(c.core().library_loading);
+        drop(gate);
+        wait_for_library(&c);
+        assert_eq!(p.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 0);
+        c.shutdown();
     }
 
     #[test]
@@ -959,6 +1109,9 @@ mod tests {
         assert!(c.item(0).contains("Music/Other"));
         c.click(ID_ITEM_BASE);
         assert_eq!(c.item(0), "Two — B");
+        c.search("b"); // artist B, not a title match
+        assert_eq!(c.item_count(), 1);
+        assert!(c.item(0).contains("Music/Other"));
         c.search("ONE");
         assert_eq!(c.item_count(), 1);
         c.click(ID_ITEM_BASE);
@@ -1063,6 +1216,74 @@ mod tests {
         assert!(c.item(0).starts_with("  "));
         c.click(ID_ITEM_BASE);
         assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        c.shutdown();
+    }
+
+    #[test]
+    fn switching_to_gaming_closes_old_professional_even_if_file_is_unavailable() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        c.engine().set_mode(SoundMode::Professional);
+        c.open_external("content://test/audio");
+        wait_for(&c, State::Playing);
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        let at = c.engine().position_ms();
+        p.refuse_open.store(true, Ordering::SeqCst);
+        c.click(ID_SOUND);
+        assert_eq!(c.click(ID_ITEM_BASE), 0);
+        assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        assert_eq!(c.engine().state().0, State::Idle);
+        assert_eq!(c.core().restore_ms, at);
+        assert!(c.core().note == Note::Unavailable);
+        c.shutdown();
+    }
+
+    #[test]
+    fn mode_change_restarts_paused_playback_without_resuming() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        c.engine().set_mode(SoundMode::Professional);
+        c.open_external("content://test/audio");
+        wait_for(&c, State::Playing);
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        let at = c.engine().position_ms();
+        c.click(ID_SOUND);
+        assert_eq!(c.click(ID_ITEM_BASE), EFFECT_START_SERVICE);
+        wait_for(&c, State::Paused);
+        assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        assert_eq!(c.engine().position_ms(), at);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 2);
+        c.shutdown();
+    }
+
+    #[test]
+    fn mode_change_during_opening_preserves_pending_pause() {
+        let _g = lock_fd();
+        let (mut c, p) = controller(100_000);
+        let gate = Arc::new(Mutex::new(()));
+        let worker_gate = Arc::clone(&gate);
+        let hold = gate.lock().unwrap();
+        c.engine = Engine::new(Arc::new(move |_mode| -> Box<dyn Sink> {
+            let _guard = worker_gate.lock().unwrap();
+            Box::new(SlowSink { channels: 1 })
+        }));
+        c.engine().set_mode(SoundMode::Professional);
+        c.open_external("content://test/audio");
+        assert_eq!(c.engine().state().0, State::Opening);
+        c.command(CMD_PAUSE);
+        let outcome = c.choose_mode(&mut c.core(), 0);
+        assert!(outcome.reconfigure);
+        assert!(outcome.pause_after);
+        assert!(outcome.start.is_some());
+        drop(hold);
+        c.engine.close_for_reconfigure();
+        let (track, at) = outcome.start.unwrap();
+        assert_eq!(c.start_with_pause(track, at, outcome.pause_after), EFFECT_START_SERVICE);
+        wait_for(&c, State::Paused);
+        assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 2);
         c.shutdown();
     }
 

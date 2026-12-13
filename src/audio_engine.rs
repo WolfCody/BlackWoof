@@ -388,6 +388,11 @@ impl Engine {
         Ok(())
     }
 
+    /// A pause requested while the decoder is still opening must survive a reconfiguration.
+    pub fn pause_requested(&self) -> bool {
+        lock(&self.session).as_ref().is_some_and(|s| s.shared.flags().1)
+    }
+
     pub fn pause(&self) {
         if let Some(s) = lock(&self.session).as_ref() {
             s.shared.set_pause(true);
@@ -417,6 +422,17 @@ impl Engine {
                 (c.state, c.error)
             }
             None => (State::Idle, None),
+        }
+    }
+
+    /// Close the old output before applying a new stream policy. Silence its observer
+    /// exactly as when replacing a track; this is not a natural end or a user stop.
+    pub fn close_for_reconfigure(&self) {
+        let _serial = lock(&self.serial);
+        let previous = lock(&self.session).take();
+        if let Some(previous) = previous {
+            previous.shared.silence();
+            previous.stop_and_join();
         }
     }
 
@@ -482,7 +498,13 @@ fn play_track(
     if start_ms > 0 {
         // Restoring a saved position: a failure only means starting from where we are.
         let frames = start_ms.saturating_mul(u64::from(info.sample_rate)) / 1000;
-        if matches!(dec.skip_frames_until(frames, &|| shared.flags().0), Ok(false)) {
+        let should_stop = || shared.flags().0;
+        let restored = if shared.mode == SoundMode::Gaming {
+            dec.skip_frames_lite_until(frames, &should_stop)
+        } else {
+            dec.skip_frames_until(frames, &should_stop)
+        };
+        if matches!(restored, Ok(false)) {
             return Ok(State::Stopped);
         }
     }

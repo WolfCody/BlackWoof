@@ -25,6 +25,7 @@
 
 use std::os::raw::c_void;
 use std::slice;
+use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,10 @@ use crate::error::{Error, ErrorKind};
 
 /// How far ahead of the speaker the engine decodes, in milliseconds.
 pub const FILL_MS: usize = 500;
+/// Reserve real PCM before starting/resuming a callback stream. Music playback does not
+/// need game-like startup latency; the existing 500 ms steady-state limit is unchanged.
+const PRIME_MS: usize = 200;
+const EDGE_MS: usize = 5;
 /// The ring can hold the fill target at the highest supported rate plus one write.
 const RING_FRAMES: usize = MAX_RATE as usize * FILL_MS / 1000 + 32_768;
 /// The callback converts in pieces of at most this many frames (its scratch buffer).
@@ -123,6 +128,44 @@ pub struct Feeder {
     format: OutFormat,
     channels: usize,
     scratch: Vec<f64>,
+    edge: Option<Edge>,
+}
+
+/// One-way stop signal shared by the playback worker and real-time callback.
+/// 0 = playing, 1 = fade requested, 2 = a subsequent callback has seen silence.
+pub struct EdgeSignal(AtomicU8);
+
+impl EdgeSignal {
+    pub fn request_stop(&self) { self.0.store(1, Ordering::Release); }
+    pub fn silent(&self) -> bool { self.0.load(Ordering::Acquire) == 2 }
+}
+
+struct Edge {
+    signal: Arc<EdgeSignal>,
+    frames: usize,
+    position: usize,
+}
+
+impl Edge {
+    fn apply(&mut self, samples: &mut [f64], channels: usize) {
+        let stopping = self.signal.0.load(Ordering::Acquire) != 0;
+        // Steady playback is untouched: no multiply, rounding or extra DSP.
+        if !stopping && self.position == self.frames { return; }
+        for frame in samples.chunks_exact_mut(channels) {
+            if stopping {
+                self.position = self.position.saturating_sub(1);
+            }
+            let gain = self.position as f64 / self.frames as f64;
+            if self.position == 0 {
+                frame.fill(0.0);
+            } else if self.position != self.frames {
+                for sample in frame { *sample *= gain; }
+            }
+            if !stopping {
+                self.position = (self.position + 1).min(self.frames);
+            }
+        }
+    }
 }
 
 /// A ring for `capacity_frames` frames of `channels` samples.
@@ -131,7 +174,7 @@ pub fn ring(capacity_frames: usize, channels: usize) -> (Pipe, Feeder) {
     let (producer, consumer) = RingBuffer::new(capacity);
     (
         Pipe { producer, capacity, channels },
-        Feeder { consumer, format: OutFormat::F32, channels: 0, scratch: Vec::new() },
+        Feeder { consumer, format: OutFormat::F32, channels: 0, scratch: Vec::new(), edge: None },
     )
 }
 
@@ -161,6 +204,14 @@ impl Feeder {
         self.channels = channels;
         self.scratch.clear();
         self.scratch.resize(SCRATCH_FRAMES * channels, 0.0);
+        self.edge = None;
+    }
+
+    /// Opt-in for the physical Android output: smooth only stream edges, not the music.
+    pub fn enable_edges(&mut self, rate: u32) -> Arc<EdgeSignal> {
+        let signal = Arc::new(EdgeSignal(AtomicU8::new(0)));
+        self.edge = Some(Edge { signal: Arc::clone(&signal), frames: (rate as usize * EDGE_MS / 1000).max(1), position: 0 });
+        signal
     }
 
     /// Moves up to `n` samples from the ring to `scratch[..n]`; the rest is silence. The ring
@@ -169,10 +220,17 @@ impl Feeder {
     fn pull(&mut self, n: usize) {
         let got = self.consumer.pop_partial_slice(&mut self.scratch[..n]).0.len();
         self.scratch[got..n].fill(0.0);
+        if let Some(edge) = &mut self.edge { edge.apply(&mut self.scratch[..n], self.channels); }
     }
 
     /// Calls `emit(offset, samples)` for consecutive pieces covering `total` samples.
     fn pieces(&mut self, total: usize, mut emit: impl FnMut(usize, &[f64])) {
+        // A later callback proves the previous fade buffer has returned to AAudio.
+        if let Some(edge) = &self.edge {
+            if edge.position == 0 && edge.signal.0.load(Ordering::Acquire) == 1 {
+                edge.signal.0.store(2, Ordering::Release);
+            }
+        }
         let mut done = 0;
         while done < total {
             let n = (total - done).min(self.scratch.len());
@@ -261,6 +319,7 @@ pub struct Granted {
 
 /// True only when source values can reach AAudio unchanged at the callback input.
 /// This does not promise that downstream Android/DAC hardware adds no processing.
+/// Physical stream-edge ramps, EQ and ducking are excluded from this transport capability.
 /// The Professional decoder and processing chain use f64, so all signed 32-bit PCM fits.
 pub fn transport_is_bit_perfect(input: StreamInfo, output: Granted) -> bool {
     let Some(source_bits) = input.bits_per_sample else {
@@ -285,6 +344,8 @@ pub trait Device {
     fn discard(&mut self);
     fn start(&mut self) -> bool;
     fn pause(&mut self) -> bool;
+    /// Optional bounded fade before discarding a playing stream (not a normal EOF).
+    fn smooth_stop(&mut self) {}
     /// Frames the stream itself holds beyond the ring (its own buffer).
     fn buffered_frames(&self) -> u64;
     /// True once the system has reported the stream as broken (device unplugged).
@@ -467,6 +528,7 @@ struct Open {
     /// The engine asked to play; wait until real PCM is queued before starting AAudio.
     start_requested: bool,
     running: bool,
+    drained: bool,
 }
 
 impl Open {
@@ -495,10 +557,14 @@ impl Open {
         self.pending.len() - self.pending_at
     }
 
-    /// Never start an empty callback stream just because the engine called start before write.
-    /// One available PCM block is enough; short tracks are handled by drain as well.
-    fn start_buffered<D: Device>(&mut self, dev: &mut D) -> Result<(), Error> {
-        if self.start_requested && !self.running && self.pipe.level() > 0 {
+    /// Prime with real PCM before exposing the stream to the real-time callback.
+    /// At EOF, drain may start a shorter buffer; do not pad or discard source samples.
+    fn start_buffered<D: Device>(&mut self, dev: &mut D, eof: bool) -> Result<(), Error> {
+        let channels = self.input.channels as usize;
+        let prime = (self.granted.rate as usize * PRIME_MS / 1000).max(1) * channels;
+        let level = self.pipe.level();
+        if self.start_requested && !self.running && level > 0
+            && (eof || level >= prime.min(self.target())) {
             if !dev.start() {
                 return Err(Error::new(ErrorKind::OutputControl));
             }
@@ -563,6 +629,7 @@ impl<D: Device> Sink for UltraSink<D> {
             pending_at: 0,
             start_requested: false,
             running: false,
+            drained: false,
         });
         Ok(())
     }
@@ -572,7 +639,7 @@ impl<D: Device> Sink for UltraSink<D> {
             return Err(Error::new(ErrorKind::OutputControl));
         };
         o.start_requested = true;
-        o.start_buffered(&mut self.dev)
+        o.start_buffered(&mut self.dev, false)
     }
 
     fn pause(&mut self) -> Result<(), Error> {
@@ -603,7 +670,7 @@ impl<D: Device> Sink for UltraSink<D> {
         // Converted audio the ring could not take last time goes first.
         loop {
             o.flush_pending();
-            o.start_buffered(&mut self.dev)?;
+            o.start_buffered(&mut self.dev, false)?;
             if o.pending_left() == 0 {
                 break;
             }
@@ -622,7 +689,7 @@ impl<D: Device> Sink for UltraSink<D> {
                 let target = o.target();
                 let taken = o.pipe.push(samples, target);
                 if taken > 0 {
-                    o.start_buffered(&mut self.dev)?;
+                    o.start_buffered(&mut self.dev, false)?;
                     return Ok(taken / channels);
                 }
                 if Instant::now() >= deadline || self.dev.failed() {
@@ -635,7 +702,7 @@ impl<D: Device> Sink for UltraSink<D> {
                 // and holds back the next write, which keeps the memory bounded.
                 resample.process(samples, &mut o.pending)?;
                 o.flush_pending();
-                o.start_buffered(&mut self.dev)?;
+                o.start_buffered(&mut self.dev, false)?;
                 Ok(frames)
             }
         }
@@ -664,7 +731,7 @@ impl<D: Device> Sink for UltraSink<D> {
         // Short resampled tracks may produce their first samples only during flush.
         o.flush_pending();
         o.start_requested = true;
-        if o.start_buffered(&mut self.dev).is_err() || !o.running {
+        if o.start_buffered(&mut self.dev, true).is_err() || !o.running {
             return;
         }
         let mut waited = 0u64;
@@ -693,9 +760,13 @@ impl<D: Device> Sink for UltraSink<D> {
             thread::sleep(Duration::from_millis(5));
             slept += 5;
         }
+        o.drained = !should_abort() && !self.dev.failed() && o.pipe.level() == 0 && o.pending_left() == 0;
     }
 
     fn close(&mut self) {
+        if self.open.as_ref().is_some_and(|o| o.running && !o.drained) && !self.dev.failed() {
+            self.dev.smooth_stop();
+        }
         self.dev.close();
         self.open = None;
     }
@@ -794,6 +865,77 @@ mod tests {
         assert_eq!(&out[6..], &[0.0; 4]);
         // an odd number of samples is never pushed: whole frames only
         assert_eq!(pipe.push(&[0.5, 0.5, 0.5], 200), 2);
+    }
+
+    #[test]
+    fn stream_edges_ramp_both_channels_and_leave_steady_pcm_exact() {
+        let (mut pipe, mut feeder) = ring(64, 2);
+        feeder.configure(OutFormat::I32, 2);
+        let signal = feeder.enable_edges(1_000); // five frames, simple deterministic fixture
+        let data: Vec<f64> = (0..64).flat_map(|_| [0.5, -0.25]).collect();
+        assert_eq!(pipe.push(&data, data.len()), data.len());
+        let mut out = [0i32; 16];
+        feeder.fill_i32(&mut out[..4]);
+        feeder.fill_i32(&mut out[4..]);
+        let expected = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0, 1.0];
+        for (frame, gain) in out.chunks_exact(2).zip(expected) {
+            assert_eq!(frame[0], (0.5f64 * gain * 2_147_483_648.0).round() as i32);
+            assert_eq!(frame[1], (-0.25f64 * gain * 2_147_483_648.0).round() as i32);
+        }
+        signal.request_stop();
+        feeder.fill_i32(&mut out[..4]);
+        feeder.fill_i32(&mut out[4..]);
+        assert!(!signal.silent());
+        for (frame, gain) in out.chunks_exact(2).zip([0.8, 0.6, 0.4, 0.2, 0.0, 0.0, 0.0, 0.0]) {
+            assert_eq!(frame[0], (0.5f64 * gain * 2_147_483_648.0).round() as i32);
+            assert_eq!(frame[1], (-0.25f64 * gain * 2_147_483_648.0).round() as i32);
+        }
+        feeder.fill_i32(&mut out);
+        assert!(signal.silent());
+        assert_eq!(out, [0; 16]);
+    }
+
+    #[test]
+    fn interrupt_during_startup_ramp_never_jumps_to_full_gain() {
+        let (mut pipe, mut feeder) = ring(16, 1);
+        feeder.configure(OutFormat::F32, 1);
+        let signal = feeder.enable_edges(1_000);
+        pipe.push(&[0.5; 16], 16);
+        let mut start = [0.0; 3];
+        feeder.fill_f32(&mut start);
+        signal.request_stop();
+        let mut end = [1.0; 5];
+        feeder.fill_f32(&mut end);
+        assert_eq!(start, [0.0, 0.1, 0.2]);
+        assert_eq!(end, [0.2, 0.1, 0.0, 0.0, 0.0]);
+        feeder.fill_f32(&mut end);
+        assert!(signal.silent());
+        assert_eq!(end, [0.0; 5]);
+    }
+
+    #[test]
+    fn shared_float_callback_preserves_quiet_signed_pcm_and_digital_silence() {
+        // 24-bit PCM includes very quiet signed samples and exact zero. Unlike the
+        // threaded fake device, this test observes EVERY output sample, including zeros.
+        let pattern = [0i32, 0, 1, -1, -3, 7, 0, 0, 8_388_607, -8_388_608];
+        let frames = SCRATCH_FRAMES + 31;
+        let data: Vec<f64> = (0..frames * 2)
+            .map(|i| f64::from(pattern[i % pattern.len()]) / 8_388_608.0)
+            .collect();
+        let (mut pipe, mut feeder) = ring(frames, 2);
+        feeder.configure(OutFormat::F32, 2);
+        assert_eq!(pipe.push(&data, data.len()), data.len());
+        let mut out = vec![f32::NAN; data.len()];
+        // Vary the callback sizes, including a request larger than scratch.
+        feeder.fill_f32(&mut out[..20]);
+        feeder.fill_f32(&mut out[20..]);
+        for (actual, expected) in out.iter().zip(&data) {
+            assert_eq!(f64::from(*actual), *expected);
+        }
+        assert_eq!(pipe.level(), 0);
+        let mut silence = [f32::NAN; 16];
+        feeder.fill_f32(&mut silence);
+        assert_eq!(silence, [0.0; 16]);
     }
 
     #[test]
@@ -1323,6 +1465,60 @@ mod tests {
     }
 
     #[test]
+    fn resampler_output_is_independent_of_input_packet_boundaries() {
+        let data = sine(997.0, 96_000.0, 12_345, 2);
+        let mut whole = Resample::new(96_000, 44_100, 2).unwrap();
+        let mut fragmented = Resample::new(96_000, 44_100, 2).unwrap();
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        whole.process(&data, &mut expected).unwrap();
+        whole.flush(&mut expected).unwrap();
+        for chunk in data.chunks(2 * 317) {
+            fragmented.process(chunk, &mut actual).unwrap();
+        }
+        fragmented.flush(&mut actual).unwrap();
+        assert_eq!(actual.len(), (12_345u64 * 44_100).div_ceil(96_000) as usize * 2);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn low_frequency_tones_remain_clean_when_converted_to_48khz() {
+        // Typical source-to-mixer rate conversions, not a model of a Bluetooth codec.
+        for rin in [44_100u32, 96_000] {
+            for hz in [20.0, 40.0, 80.0] {
+                let input = sine(hz, f64::from(rin), rin as usize, 2);
+                let mut r = Resample::new(rin, 48_000, 2).unwrap();
+                let mut out = Vec::new();
+                for piece in input.chunks(2 * 317) {
+                    r.process(piece, &mut out).unwrap();
+                }
+                r.flush(&mut out).unwrap();
+                assert_eq!(out.len(), 96_000);
+                assert!(out.iter().all(|s| s.is_finite()));
+                let (amp, residual) = fit_sine(&out, 2, hz, 48_000.0, 2_000);
+                assert!((amp - 0.5).abs() < 0.0005, "{rin} Hz / {hz} Hz: amplitude {amp}");
+                assert!(residual < -100.0, "{rin} Hz / {hz} Hz: residual {residual} dB");
+                assert!(out.chunks_exact(2).all(|frame| frame[0] == frame[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn resampling_digital_silence_never_creates_a_signal() {
+        for rin in [44_100u32, 96_000] {
+            let mut r = Resample::new(rin, 48_000, 2).unwrap();
+            let mut out = Vec::new();
+            let input = vec![0.0; 12_345 * 2];
+            for piece in input.chunks(2 * 317) {
+                r.process(piece, &mut out).unwrap();
+            }
+            r.flush(&mut out).unwrap();
+            assert_eq!(out.len(), (12_345u64 * 48_000).div_ceil(u64::from(rin)) as usize * 2);
+            assert!(out.iter().all(|s| *s == 0.0));
+        }
+    }
+
+    #[test]
     fn a_tone_near_the_top_of_the_band_survives_too() {
         // 20 kHz at 44.1 kHz going to 48 kHz: close to the edge, where a poor filter rolls off
         let input = sine(20_000.0, 44_100.0, 44_100, 2);
@@ -1405,20 +1601,62 @@ mod tests {
     }
 
     #[test]
-    fn start_waits_until_first_pcm_is_queued() {
+    fn start_waits_for_a_real_pcm_reserve_and_preserves_every_sample() {
         let dev = FakeDevice::usb_dac();
         let running = Arc::clone(&dev.running);
+        let callbacks = Arc::clone(&dev.callbacks);
+        let captured = Arc::clone(&dev.captured);
         let mut sink = UltraSink::new(dev);
         sink.open(stereo(48_000)).unwrap();
+        let frames = 48_000 * PRIME_MS / 1000;
+        let input = pattern(frames * 2);
         sink.start().unwrap();
         assert!(!running.load(Ordering::SeqCst));
         sink.pause().unwrap(); // no Android pause request for a stream that never started
-        assert_eq!(sink.write(&pattern(960)).unwrap(), 480);
+        assert_eq!(sink.write(&input[..960]).unwrap(), 480);
         assert!(!running.load(Ordering::SeqCst));
         sink.start().unwrap();
+        assert!(!running.load(Ordering::SeqCst));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        // The producer may stall after the first block without causing a callback underrun.
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(sink.write(&input[960..input.len()-2]).unwrap(), frames - 481);
+        assert!(!running.load(Ordering::SeqCst));
+        assert_eq!(sink.write(&input[input.len()-2..]).unwrap(), 1);
         assert!(running.load(Ordering::SeqCst));
         sink.drain(&|| false);
         sink.close();
+        assert_eq!(captured.lock().unwrap().samples, input);
+    }
+
+    #[test]
+    fn short_native_track_drains_without_waiting_for_full_prime() {
+        let dev = FakeDevice::usb_dac();
+        let running = Arc::clone(&dev.running);
+        let captured = Arc::clone(&dev.captured);
+        let mut sink = UltraSink::new(dev);
+        sink.open(stereo(48_000)).unwrap();
+        sink.start().unwrap();
+        let input = pattern(200);
+        assert_eq!(sink.write(&input).unwrap(), 100);
+        assert!(!running.load(Ordering::SeqCst));
+        sink.drain(&|| false);
+        sink.close();
+        assert_eq!(captured.lock().unwrap().samples, input);
+    }
+
+    #[test]
+    fn stopping_during_priming_does_not_start_the_callback() {
+        let dev = FakeDevice::usb_dac();
+        let callbacks = Arc::clone(&dev.callbacks);
+        let mut sink = UltraSink::new(dev);
+        sink.open(stereo(48_000)).unwrap();
+        sink.start().unwrap();
+        assert_eq!(sink.write(&pattern(200)).unwrap(), 100);
+        sink.drain(&|| true);
+        sink.close();
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1483,6 +1721,35 @@ mod tests {
         assert_eq!(output.format, Some(OutFormat::I32));
         assert_eq!(output.samples.len(), data.len(), "no frames lost or added");
         assert_eq!(output.samples, data, "all 32 source bits survive the ring and callback");
+    }
+
+    #[test]
+    fn maximum_supported_rate_preserves_all_32_bits_and_stops_callbacks_on_close() {
+        let dev = FakeDevice::new(vec![384_000], 384_000, OutFormat::I32, true, false, false);
+        let captured = Arc::clone(&dev.captured);
+        let callbacks = Arc::clone(&dev.callbacks);
+        let running = Arc::clone(&dev.running);
+        let mut sink = UltraSink::new(dev);
+        let info = StreamInfo { sample_rate: 384_000, channels: 2, bits_per_sample: Some(32) };
+        sink.open(info).unwrap();
+        assert_eq!(sink.granted(), Some(Granted { rate: 384_000, format: OutFormat::I32, exclusive: true }));
+        assert!(sink.transport_is_bit_perfect());
+        assert!(sink.open.as_ref().unwrap().resample.is_none());
+        sink.start().unwrap();
+        let data: Vec<f64> = (0..8192).map(|i| {
+            let value = (i as i32).wrapping_mul(0x1234_5679);
+            f64::from(value) / 2_147_483_648.0
+        }).collect();
+        write_all(&mut sink, &data, 2);
+        sink.drain(&|| false);
+        sink.close();
+        assert_eq!(captured.lock().unwrap().samples, data);
+        assert!(sink.open.is_none());
+        assert!(!running.load(Ordering::SeqCst));
+        assert!(sink.dev.runner.is_none());
+        let before = callbacks.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(callbacks.load(Ordering::SeqCst), before);
     }
 
     #[test]

@@ -187,6 +187,17 @@ impl Decoder {
     /// Returns false when stopped. Checking between packets avoids making Next/Stop wait
     /// for a long saved-position restore. Normal decoding and FLAC verification are unchanged.
     pub fn skip_frames_until(&mut self, frames: u64, should_stop: &dyn Fn() -> bool) -> Result<bool, Error> {
+        self.skip_frames_impl(frames, should_stop, false)
+    }
+
+    /// Gaming-only restoration: still decode every packet to preserve codec state,
+    /// but avoid interleaving/converting packets whose samples will all be discarded.
+    /// A verified stream always keeps the original path.
+    pub fn skip_frames_lite_until(&mut self, frames: u64, should_stop: &dyn Fn() -> bool) -> Result<bool, Error> {
+        self.skip_frames_impl(frames, should_stop, !self.verify)
+    }
+
+    fn skip_frames_impl(&mut self, frames: u64, should_stop: &dyn Fn() -> bool, lite: bool) -> Result<bool, Error> {
         if should_stop() {
             return Ok(false);
         }
@@ -204,7 +215,8 @@ impl Decoder {
             if should_stop() {
                 return Ok(false);
             }
-            match self.step()? {
+            let step = if lite { self.step_discarding(&mut left)? } else { self.step()? };
+            match step {
                 Step::Samples => {
                     if self.scratch.len() <= left {
                         left -= self.scratch.len();
@@ -222,6 +234,12 @@ impl Decoder {
 
     /// Decodes the next packet of the chosen track into `scratch`.
     fn step(&mut self) -> Result<Step, Error> {
+        self.step_discarding(&mut 0)
+    }
+
+    // Whole discarded packets still go through the codec and format checks.
+    // On a partial packet, leave conversion and trimming to the original code.
+    fn step_discarding(&mut self, discard: &mut usize) -> Result<Step, Error> {
         let mut failures: u32 = 0;
         loop {
             let packet = match self.format.next_packet() {
@@ -273,6 +291,13 @@ impl Decoder {
                         return Ok(Step::End);
                     }
                     self.scratch.clear();
+                    if *discard != 0 {
+                        let samples = buf.frames().saturating_mul(channels as usize);
+                        if samples <= *discard {
+                            *discard -= samples;
+                            return Ok(Step::Samples);
+                        }
+                    }
                     buf.copy_to_vec_interleaved(&mut self.scratch);
                     return Ok(Step::Samples);
                 }
@@ -499,6 +524,63 @@ mod tests {
             let want = pcm_value(24, 5_000 + (i / 2) as u32, (i % 2) as u16);
             assert_eq!(f64::from(*s) * scale, f64::from(want), "sample {i}");
         }
+    }
+
+    #[test]
+    fn lite_restore_matches_original_samples_across_packet_boundaries() {
+        let _g = lock_fd();
+        for bytes in [
+            flac_verbatim_bytes(96_000, 2, 24, 20_000),
+            wav_bytes(44_100, 1, 20_000),
+        ] {
+            for frames in [0, 1, 4096, 8192, 12345, 20_000, 25_000] {
+                let mut original = Decoder::open(open_temp(&bytes)).unwrap();
+                let mut lite = Decoder::open(open_temp(&bytes)).unwrap();
+                assert!(original.skip_frames_until(frames, &|| false).unwrap());
+                assert!(lite.skip_frames_lite_until(frames, &|| false).unwrap());
+                let (expected, original_error) = drain(&mut original);
+                let (actual, lite_error) = drain(&mut lite);
+                assert_eq!(original_error, lite_error);
+                assert!(original_error.is_none());
+                assert_eq!(actual, expected, "seek at {frames}");
+            }
+        }
+    }
+
+    #[test]
+    fn lite_restore_discards_full_packets_without_f64_copy() {
+        let _g = lock_fd();
+        let bytes = flac_verbatim_bytes(96_000, 2, 24, 20_000);
+        let mut dec = Decoder::open(open_temp(&bytes)).unwrap();
+        let first_samples = dec.scratch.len();
+        dec.scratch_ready = false;
+        let mut left = 16_000 * 2 - first_samples;
+        let before = left;
+        assert!(matches!(dec.step_discarding(&mut left).unwrap(), Step::Samples));
+        assert!(left < before);
+        assert!(dec.scratch.is_empty());
+    }
+
+    #[test]
+    fn lite_restore_can_cancel_and_resume_at_a_packet_boundary() {
+        let _g = lock_fd();
+        let bytes = flac_verbatim_bytes(96_000, 2, 24, 20_000);
+        let mut dec = Decoder::open(open_temp(&bytes)).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let done = dec.skip_frames_lite_until(18_000, &|| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            n == 3
+        }).unwrap();
+        assert!(!done);
+        assert_eq!(calls.get(), 3);
+        assert!(!dec.ended);
+        assert!(!dec.scratch_ready);
+        assert!(dec.scratch.is_empty());
+        let (tail, err) = drain(&mut dec);
+        assert!(err.is_none());
+        assert!(!tail.is_empty());
+        assert!(tail.len() < 40_000);
     }
 
     #[test]

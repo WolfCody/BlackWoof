@@ -18,12 +18,14 @@ use std::os::raw::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::os::raw::{c_char, c_int};
 
 use crate::audio_engine::{f64_to_i16, Sink};
 use crate::decoder::StreamInfo;
 use crate::error::{Error, ErrorKind};
-use crate::ultra::{Device, Feeder, Granted, OutFormat, Request};
+use crate::ultra::{Device, EdgeSignal, Feeder, Granted, OutFormat, Request};
+use std::time::{Duration, Instant};
 
 #[repr(C)]
 struct AAudioStreamBuilder {
@@ -121,6 +123,57 @@ extern "C" {
     fn AAudioStream_setBufferSizeInFrames(stream: *mut AAudioStream, frames: i32) -> i32;
 }
 
+// Capture policy was introduced in API 29. Resolve it lazily rather than importing
+// API-29 symbols into the API-28-compatible shared object. No work in the audio callback.
+const ALLOW_CAPTURE_BY_NONE: i32 = 3;
+type SetCapture = unsafe extern "C" fn(*mut AAudioStreamBuilder, i32);
+type GetCapture = unsafe extern "C" fn(*mut AAudioStream) -> i32;
+
+#[link(name = "dl")]
+extern "C" {
+    fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+static CAPTURE_API: OnceLock<Option<(SetCapture, GetCapture)>> = OnceLock::new();
+static STREAMER: AtomicBool = AtomicBool::new(false);
+
+fn capture_api() -> Option<(SetCapture, GetCapture)> {
+    *CAPTURE_API.get_or_init(|| unsafe {
+        // RTLD_NOW = 2. Keep the successful library reference for process lifetime,
+        // so the cached function pointers cannot become dangling.
+        let handle = dlopen(c"libaaudio.so".as_ptr(), 2);
+        if handle.is_null() { return None; }
+        let set = dlsym(handle, c"AAudioStreamBuilder_setAllowedCapturePolicy".as_ptr());
+        let get = dlsym(handle, c"AAudioStream_getAllowedCapturePolicy".as_ptr());
+        if set.is_null() || get.is_null() {
+            dlclose(handle);
+            return None;
+        }
+        Some((std::mem::transmute::<*mut c_void, SetCapture>(set),
+              std::mem::transmute::<*mut c_void, GetCapture>(get)))
+    })
+}
+
+pub fn set_streamer(enabled: bool) -> bool {
+    if enabled && capture_api().is_none() { return false; }
+    STREAMER.store(enabled, Ordering::Release);
+    true
+}
+
+/// Apply and later verify the same policy snapshot for a newly opened stream.
+unsafe fn capture_request(builder: *mut AAudioStreamBuilder) -> Result<Option<GetCapture>, ()> {
+    if !STREAMER.load(Ordering::Acquire) { return Ok(None); }
+    let (set, get) = capture_api().ok_or(())?;
+    set(builder, ALLOW_CAPTURE_BY_NONE);
+    Ok(Some(get))
+}
+
+unsafe fn capture_granted(stream: *mut AAudioStream, get: Option<GetCapture>) -> bool {
+    get.is_none_or(|read| read(stream) == ALLOW_CAPTURE_BY_NONE)
+}
+
 pub struct AAudioSink {
     stream: *mut AAudioStream,
     channels: usize,
@@ -170,6 +223,10 @@ unsafe fn open_stream(info: StreamInfo, format: i32) -> *mut AAudioStream {
     AAudioStreamBuilder_setFormat(builder, format);
     AAudioStreamBuilder_setSampleRate(builder, info.sample_rate as i32);
     AAudioStreamBuilder_setChannelCount(builder, info.channels as i32);
+    let capture = match capture_request(builder) {
+        Ok(capture) => capture,
+        Err(()) => { AAudioStreamBuilder_delete(builder); return ptr::null_mut(); }
+    };
 
     let mut stream: *mut AAudioStream = ptr::null_mut();
     let result = AAudioStreamBuilder_openStream(builder, &mut stream);
@@ -179,7 +236,8 @@ unsafe fn open_stream(info: StreamInfo, format: i32) -> *mut AAudioStream {
     }
 
     let actual = AAudioStream_getFormat(stream);
-    let same = AAudioStream_getSampleRate(stream) == info.sample_rate as i32
+    let same = capture_granted(stream, capture)
+        && AAudioStream_getSampleRate(stream) == info.sample_rate as i32
         && AAudioStream_getChannelCount(stream) == info.channels as i32
         && (actual == FORMAT_PCM_FLOAT || actual == FORMAT_PCM_I16);
     if !same {
@@ -301,13 +359,15 @@ impl Sink for AAudioSink {
             let mut state = AAudioStream_getState(self.stream);
             let mut slices = 0u32;
             while state == STATE_STOPPING && slices < DRAIN_MAX_SLICES && !should_abort() {
+                // Count every call, even a spurious successful return with unchanged state.
+                // A buggy driver must not keep the Gaming worker in this loop forever.
+                slices += 1;
                 let mut next: i32 = state;
                 if AAudioStream_waitForStateChange(self.stream, state, &mut next, DRAIN_SLICE_NS)
                     == OK
                 {
                     state = next;
                 } else {
-                    slices += 1;
                     state = AAudioStream_getState(self.stream);
                 }
             }
@@ -412,6 +472,7 @@ pub struct AAudioDevice {
     flags_raw: *const Flags,
     started: bool,
     buffer_frames: u64,
+    edges: Option<Arc<EdgeSignal>>,
 }
 
 impl AAudioDevice {
@@ -423,6 +484,7 @@ impl AAudioDevice {
             flags_raw: ptr::null(),
             started: false,
             buffer_frames: 0,
+            edges: None,
         }
     }
 
@@ -495,6 +557,10 @@ impl Device for AAudioDevice {
                 self.flags_raw as *mut c_void,
             );
 
+            let capture = match capture_request(builder) {
+                Ok(capture) => capture,
+                Err(()) => { AAudioStreamBuilder_delete(builder); return None; }
+            };
             let mut stream: *mut AAudioStream = ptr::null_mut();
             let result = AAudioStreamBuilder_openStream(builder, &mut stream);
             AAudioStreamBuilder_delete(builder);
@@ -502,6 +568,10 @@ impl Device for AAudioDevice {
                 return None;
             }
 
+            if !capture_granted(stream, capture) {
+                AAudioStream_close(stream);
+                return None;
+            }
             let rate = AAudioStream_getSampleRate(stream);
             let channels = AAudioStream_getChannelCount(stream);
             let format = from_aaudio(AAudioStream_getFormat(stream));
@@ -517,6 +587,7 @@ impl Device for AAudioDevice {
 
             // The stream is open but not started, so no callback can be running yet.
             (*self.feeder).configure(format, request.channels);
+            self.edges = Some((*self.feeder).enable_edges(rate as u32));
             let capacity = AAudioStream_getBufferCapacityInFrames(stream);
             if capacity > 0 {
                 AAudioStream_setBufferSizeInFrames(stream, capacity);
@@ -538,6 +609,7 @@ impl Device for AAudioDevice {
         }
         self.stream = ptr::null_mut();
         self.started = false;
+        self.edges = None;
     }
 
     fn start(&mut self) -> bool {
@@ -558,6 +630,37 @@ impl Device for AAudioDevice {
         }
         // SAFETY: `stream` is live and owned here.
         unsafe { self.pause_and_wait() }
+    }
+
+    fn smooth_stop(&mut self) {
+        if self.stream.is_null() || !self.started || self.failed() { return; }
+        let Some(edges) = self.edges.as_ref() else { return; };
+        edges.request_stop();
+        // The callback never waits. The owner thread waits only on interrupted tracks,
+        // not on EOF, with bounded fallback for a disconnected/stalled Bluetooth route.
+        let deadline = Instant::now() + Duration::from_millis(80);
+        while !edges.silent() && !self.failed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !edges.silent() || self.failed() { return; }
+        unsafe {
+            // Unlike pause, stop lets already submitted PCM play out (AAudio API 26).
+            if AAudioStream_requestStop(self.stream) != OK { return; }
+            self.started = false;
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while AAudioStream_getState(self.stream) == STATE_STOPPING {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || self.failed() { break; }
+                let mut next = STATE_STOPPING;
+                let _ = AAudioStream_waitForStateChange(
+                    self.stream, STATE_STOPPING, &mut next,
+                    left.as_nanos().min(20_000_000) as i64);
+                if next == STATE_STOPPING {
+                    // Some drivers return immediately without a transition.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
     }
 
     fn buffered_frames(&self) -> u64 {

@@ -1,11 +1,17 @@
 package com.dzekiwolf.blackwoof;
 
 import android.app.Activity;
-import android.app.AlertDialog;
-import android.content.DialogInterface;
 import android.widget.EditText;
 import android.widget.SeekBar;
-import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.text.InputType;
+import android.view.KeyEvent;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -39,6 +45,9 @@ public final class MainActivity extends Activity {
     private static final int RED = 0xFFFF3B30;
 
     private static volatile MainActivity current;
+    // Only RAM: Android owns the actual grant and remembers a denial. Never poll permissions.
+    private static boolean startupPermissionConsidered;
+    private boolean audioPermissionPending;
 
     private LinearLayout host;
     private ListView list;
@@ -48,6 +57,8 @@ public final class MainActivity extends Activity {
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean renderQueued = new AtomicBoolean();
     private SeekBar progressBar;
+    private EditText searchField;
+    private String appliedQuery = "";
     private TextView progressTime;
     private String progressUri = "";
     private String dragUri = "";
@@ -87,6 +98,7 @@ public final class MainActivity extends Activity {
         outer.setFitsSystemWindows(true);
         host = new LinearLayout(this);
         host.setOrientation(LinearLayout.VERTICAL);
+        host.setFocusableInTouchMode(true);
         int pad = dp(16);
         host.setPadding(pad, pad, pad, pad);
         outer.addView(host, new LinearLayout.LayoutParams(
@@ -111,6 +123,7 @@ public final class MainActivity extends Activity {
         super.onResume();
         current = this;
         render();
+        maybeRequestStartupAudioPermission();
     }
 
     @Override
@@ -135,7 +148,9 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQUEST_AUDIO && Native.LOADED) {
+        if (requestCode == REQUEST_AUDIO) {
+            audioPermissionPending = false;
+            if (!Native.LOADED) return;
             boolean granted = grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             Native.nativePermissionResult(granted ? 1 : 0);
@@ -171,8 +186,27 @@ public final class MainActivity extends Activity {
             startPlaybackService();
         }
         if ((effects & Native.EFFECT_REQUEST_PERMISSION) != 0) {
-            requestPermissions(new String[] { Platform.audioPermission() }, REQUEST_AUDIO);
+            requestAudioPermission();
         }
+    }
+
+    // Ask on the first normal launcher entry, not on a tile, service, or ACTION_VIEW.
+    // A previous denial that requires a rationale stays an explicit Music-screen action.
+    private void maybeRequestStartupAudioPermission() {
+        if (startupPermissionConsidered || !Native.LOADED || getIntent() == null
+                || !Intent.ACTION_MAIN.equals(getIntent().getAction())) return;
+        startupPermissionConsidered = true;
+        if (!Platform.hasAudioPermission()
+                && !shouldShowRequestPermissionRationale(Platform.audioPermission())) {
+            requestAudioPermission();
+        }
+    }
+
+    private void requestAudioPermission() {
+        if (audioPermissionPending || Platform.hasAudioPermission()) return;
+        startupPermissionConsidered = true;
+        audioPermissionPending = true;
+        requestPermissions(new String[] { Platform.audioPermission() }, REQUEST_AUDIO);
     }
 
     /**
@@ -222,6 +256,14 @@ public final class MainActivity extends Activity {
             View row = list.getChildAt(0);
             top = row == null ? 0 : row.getTop();
         }
+        String draft = searchField == null ? null : searchField.getText().toString();
+        boolean searchFocused = searchField != null && searchField.hasFocus();
+        int cursor = searchField == null ? 0 : Math.max(0, searchField.getSelectionStart());
+        String oldQuery = appliedQuery;
+        if (!"music".equals(nextKey) || !"music".equals(screenKey)) {
+            draft = null;
+            searchFocused = false;
+        }
         lastScreen = screen;
         screenKey = nextKey;
         uiHandler.removeCallbacks(progressTick);
@@ -229,6 +271,8 @@ public final class MainActivity extends Activity {
         progressTime = null;
         dragging = false;
         host.removeAllViews();
+        host.requestFocus();
+        searchField = null;
         list = null;
         for (String line : lines) {
             if (line.startsWith("T|")) {
@@ -249,14 +293,13 @@ public final class MainActivity extends Activity {
                 }
                 host.addView(row);
             } else if (line.startsWith("Q|")) {
-                final String caption = line.substring(2);
-                TextView search = label("[ " + caption + " ]", color);
-                search.setMinHeight(dp(48));
-                search.setGravity(Gravity.CENTER_VERTICAL);
-                search.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View view) { openSearch(caption); }
-                });
-                host.addView(search);
+                String[] parts = line.split("\\|", 3);
+                if (parts.length == 3) {
+                    appliedQuery = parts[2];
+                    boolean keepDraft = draft != null && oldQuery.equals(appliedQuery);
+                    addSearch(parts[1], keepDraft ? draft : appliedQuery, color,
+                            keepDraft && searchFocused, cursor);
+                }
             } else if (line.startsWith("P|")) {
                 addProgress(color);
             } else if (line.startsWith("LIST|")) {
@@ -280,29 +323,110 @@ public final class MainActivity extends Activity {
         refreshProgress();
     }
 
-    private void openSearch(String caption) {
-        final EditText field = new EditText(this);
-        field.setSingleLine(true);
-        field.setHint(caption);
-        field.setTextColor(GRAY);
-        field.setHintTextColor(GRAY);
-        field.setTypeface(Typeface.MONOSPACE);
-        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle(caption).setView(field)
-                .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int which) {
-                        if (Native.LOADED) Native.nativeSearch(field.getText().toString());
-                    }
-                }).setNegativeButton(android.R.string.cancel, null).create();
-        dialog.show();
+    private void addSearch(String caption, String text, int color, boolean restoreFocus, int cursor) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        searchField = new EditText(this);
+        searchField.setSingleLine(true);
+        searchField.setInputType(InputType.TYPE_CLASS_TEXT);
+        searchField.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchField.setTypeface(Typeface.MONOSPACE);
+        searchField.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        searchField.setTextColor(color);
+        searchField.setHintTextColor(color);
+        searchField.setBackgroundColor(Color.BLACK);
+        if (Build.VERSION.SDK_INT >= 29) {
+            GradientDrawable cursorDrawable = new GradientDrawable();
+            cursorDrawable.setColor(color);
+            cursorDrawable.setSize(dp(2), dp(20));
+            searchField.setTextCursorDrawable(cursorDrawable);
+        }
+        searchField.setPadding(0, 0, dp(4), 0);
+        searchField.setMinHeight(dp(48));
+        searchField.setHint(caption + "...");
+        searchField.setText(text);
+        searchField.setContentDescription(caption);
+        searchField.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override public boolean onEditorAction(TextView view, int action, KeyEvent event) {
+                if (action == EditorInfo.IME_ACTION_SEARCH ||
+                        (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER)) {
+                    if (event == null || event.getAction() == KeyEvent.ACTION_DOWN) submitSearch();
+                    return true;
+                }
+                return false;
+            }
+        });
+        row.addView(searchField, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView submit = label("[ " + caption + " ]", color);
+        submit.setMinHeight(dp(48));
+        submit.setGravity(Gravity.CENTER_VERTICAL);
+        submit.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { submitSearch(); }
+        });
+        row.addView(submit);
+        host.addView(row);
+        if (restoreFocus) {
+            searchField.requestFocus();
+            searchField.setSelection(Math.min(cursor, searchField.length()));
+        }
+    }
+
+    private void submitSearch() {
+        if (searchField == null || !Native.LOADED) return;
+        String text = searchField.getText().toString();
+        InputMethodManager keyboard = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (keyboard != null) keyboard.hideSoftInputFromWindow(searchField.getWindowToken(), 0);
+        searchField.clearFocus();
+        host.requestFocus();
+        Native.nativeSearch(text);
+    }
+
+    /** Draw only the monospaced character line, but retain Android SeekBar's touch,
+     * keyboard and accessibility semantics. No bitmap, gradient or animation. */
+    private final class TextSeekBar extends SeekBar {
+        private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final StringBuilder chars = new StringBuilder(26);
+        private final float normalSize;
+        TextSeekBar(int color) {
+            super(MainActivity.this);
+            ink.setTypeface(Typeface.MONOSPACE);
+            ink.setColor(color);
+            normalSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 16,
+                    getResources().getDisplayMetrics());
+            setThumb(null);
+            setThumbOffset(0);
+            setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+            setBackgroundColor(Color.BLACK);
+            setPadding(0, 0, 0, 0);
+            setMinimumHeight(dp(48));
+        }
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            ink.setTextSize(normalSize);
+            float cell = Math.min(ink.measureText("-"), w / 26f);
+            // Match native touch coordinates to the centers of the first and last glyphs.
+            setPadding(Math.round(cell * 1.5f), 0, Math.max(0, w - Math.round(cell * 24.5f)), 0);
+        }
+        @Override protected synchronized void onDraw(Canvas canvas) {
+            int cells = 24;
+            int at = Math.min(cells - 1, Math.max(0,
+                    Math.round(getProgress() * (cells - 1) / (float) Math.max(1, getMax()))));
+            chars.setLength(0);
+            chars.append('[');
+            for (int i = 0; i < cells; i++) chars.append(i < at ? '=' : i == at ? '>' : '-');
+            chars.append(']');
+            ink.setTextSize(normalSize);
+            float width = ink.measureText(chars, 0, chars.length());
+            if (width > getWidth() && getWidth() > 0) ink.setTextSize(normalSize * getWidth() / width);
+            // Canvas's CharSequence overload is API 23+, safe at our minSdk 28.
+            float baseline = (getHeight() - ink.ascent() - ink.descent()) / 2f;
+            canvas.drawText(chars, 0, chars.length(), 0f, baseline, ink);
+        }
     }
 
     private void addProgress(int color) {
-        progressBar = new SeekBar(this);
+        progressBar = new TextSeekBar(color);
         progressBar.setMax(1000);
-        ColorStateList tint = ColorStateList.valueOf(color);
-        progressBar.setProgressTintList(tint);
-        progressBar.setThumbTintList(tint);
         progressTime = label("", color);
         host.addView(progressBar);
         host.addView(progressTime);
@@ -313,7 +437,10 @@ public final class MainActivity extends Activity {
                 uiHandler.removeCallbacks(progressTick);
             }
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                // No JNI call or decoding for every movement of the thumb.
+                bar.invalidate();
+                // Drag commits only on release; keyboard/accessibility changes are discrete.
+                if (fromUser && !dragging && current == MainActivity.this && Native.LOADED
+                        && !progressUri.isEmpty()) apply(Native.nativeSeek(progressUri, value));
             }
             @Override public void onStopTrackingTouch(SeekBar bar) {
                 dragging = false;

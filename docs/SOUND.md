@@ -21,8 +21,9 @@ red text colour.
 
 `[ SOUND ]` on the player opens **Sound**:
 
-- a two-row list: `Gaming - Symphonia` and `Professional - ULTRA HD` (the chosen one has `>`);
-  Gaming is the default;
+- a two-row list: `Gaming - Symphonia lite` and `Professional - ULTRA HD` (the chosen one has `>`);
+  Gaming is the default; Symphonia lite is a UI label for the existing low-power path,
+  not a separate Symphonia fork or codec;
 - two lines about the chosen mode;
 - `[ EQUALIZER ]` and `[ BACK ]`.
 
@@ -151,3 +152,19 @@ apps' sounds are muted while Professional mode plays in exclusive mode.
 ## ULTRA HD precision selection and startup candidate
 
 The Rust stream selector now checks actual granted bit depth in each existing rate/sharing tier. It keeps the original priority (source-rate exclusive, native-rate exclusive, native-rate shared) and tries other format requests if a grant is narrower than the source. A lower-precision fallback is explicitly not bit-perfect. Streams outside the supported output rate ceiling are rejected. Initial stream startup waits until real PCM is queued, including very short resampled files that only produce output during drain. No artificial upsampling, dither, extra DSP or changes to Gaming, the f64 ring, EQ, resampler filter, JNI or Java. Host regression tests model downgraded grants, fallback choice and startup; audible results and actual hardware format negotiation still require device testing.
+
+## Final quality and mode isolation audit
+
+Gaming creates only AAudioSink; ULTRA HD's ring, Feeder, resampler and callback are allocated only for a Professional session. Engine replacement joins the old worker, and UltraSink closes the device before freeing callback data and ring. Mode switching now also replaces an Opening session and preserves a pending pause. If reopening the URI fails, the old output is still closed. Native code remains mapped in both modes; there is no second running engine. Tests cover paused/opening switches, failed reopen, 384 kHz/32-bit exact output in a simulated DAC, callback teardown, and resampling independent of packet boundaries. Filter parameters, EQ, precision and negotiation preference remain unchanged. Existing numerical tests assert residual below -110 dB for selected 1 kHz signals, below -100 dB near 20 kHz, and alias peak below -80 dB for the selected downsampling case; these are software fixture thresholds, not DAC measurements. For source-exact playback use Flat/off EQ, unity gain and actual matching rate/precision; downstream Android and hardware can still process sound. No synthetic upsampling or enhancement to claim higher fidelity.
+
+## Reported low-frequency rumble — stabilization candidate
+
+The owner reported a quiet, low rumbling/dragging sound during Professional playback. Root cause is not reproduced on hardware. One concrete weakness was startup/resume after just one decoded block: a delayed producer could empty the ring and the callback would insert silence. ULTRA HD now primes 200 ms of actual PCM (within the existing 500 ms fill limit) before starting/resuming; EOF may start a shorter buffer and cancellation must not start it at all. No EQ, bass cut, limiter, dither, output-format preference, resampler coefficients or Gaming changes. This may add startup/resume latency, not extra steady-state buffer capacity. Tests simulate delayed production, short native/resampled files and cancellation. A sustained producer stall, device HAL/driver issue, clipping from EQ/resampling, or noise already in the source may still cause audible artifacts. Compare the same section at modest volume with Flat/off EQ, Gaming, and a different output if available. Do not declare the report fixed until verified on the affected device.
+
+### Bluetooth follow-up
+
+Owner clarified the reported sound was heard over Bluetooth and could be in the source recording. Android A2DP negotiates a codec with the receiving device and encodes audio after the application output (https://source.android.com/docs/core/connect/bluetooth/services). AAudio stream format is not the wireless codec or proof of end-to-end lossless playback. Do not force a codec, sample rate or disable bass to conceal an unconfirmed problem. The priming candidate 98d86f6 passed CI #95/#96; #96 reports 138 tests and a 1,209,037-byte verified APK. Additional host tests check 20/40/80 Hz at 44.1/96 -> 48 kHz (amplitude error <0.0005, residual below -100 dB relative to full scale), exact digital silence through sinc, and every quiet signed 24-bit PCM sample in the F32 callback including zeros. These test changes do not modify production DSP or Bluetooth policy. New CI is required for the added tests. Hardware A/B remains a release gate.
+
+### Short click on rapid track switching
+
+Owner reports a brief click during rapid switching. The old callback stream was previously cut with pause/close, potentially at nonzero amplitude. Android Professional output now opts into a 5 ms sample-frame gain ramp on a new stream and a 5 ms ramp to zero before interrupted close, with the same gain for both channels. Only those edges change PCM; steady-state samples are untouched. The fade-out is best effort: wait up to 80 ms for a subsequent silent callback, then requestStop and wait up to 100 ms for buffered data; a failed/disconnected route closes normally. No callback sleeps, allocations or locks, no crossfade, no change to Gaming, normal pause or the resampler. Natural EOF skips the interrupted-close ramp. This deliberately trades exact first/last transition samples and possibly a short extra switching delay for less audible discontinuity. No Bluetooth hardware guarantee. Tests cover split callback ramps, exact unity section and interrupt during fade-in. Android stop semantics: https://developer.android.com/ndk/reference/group/audio#aaudiostream_requeststop.

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Four permissions, nothing else, never INTERNET: scripts/verify_apk.sh enforces this exact set.
      FOREGROUND_SERVICE(+_MEDIA_PLAYBACK): the service that keeps playback alive.
-     READ_MEDIA_AUDIO (API 33+) / READ_EXTERNAL_STORAGE (API 28-32): the music list; asked for only
-     when the user first opens it. minSdk/targetSdk/version are passed to aapt2 by build_apk.sh. -->
+     READ_MEDIA_AUDIO (API 33+) / READ_EXTERNAL_STORAGE (API 28-32): asked on normal first launch
+     or explicit library access. No scan until Music opens. minSdk/targetSdk/version are passed to aapt2 by build_apk.sh. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.dzekiwolf.blackwoof">
 

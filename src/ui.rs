@@ -38,6 +38,7 @@ pub const ID_EQ_RESET: i32 = 18;
 pub const ID_EQ_PRESETS: i32 = 19;
 pub const ID_FOLDERS: i32 = 20;
 pub const ID_CLEAR_SEARCH: i32 = 21;
+pub const ID_STREAMER: i32 = 22;
 /// List row `i` is reported as `ID_ITEM_BASE + i`.
 pub const ID_ITEM_BASE: i32 = 1000;
 
@@ -65,6 +66,7 @@ pub enum Note {
     Empty,
     Denied,
     Unavailable,
+    CaptureUnavailable,
     Error(ErrorKind),
 }
 
@@ -80,6 +82,7 @@ pub struct View<'a> {
     pub note: Note,
     pub list_len: usize,
     pub folders: bool,
+    pub streamer: bool,
     pub folder: Option<&'a str>,
     pub query: &'a str,
     pub mode: SoundMode,
@@ -113,6 +116,7 @@ pub fn note_text(note: Note, lang: Lang) -> String {
             "No access to music. Press REFRESH to try again.",
         ),
         Note::Unavailable => pick(lang, "Файл недоступен", "File is not available"),
+        Note::CaptureUnavailable => pick(lang, "Режим стримера недоступен (Android 10+)", "Streamer mode unavailable (Android 10+)"),
         Note::Error(kind) => match kind {
             ErrorKind::InvalidFd | ErrorKind::Io => pick(lang, "Файл недоступен", "File is not available"),
             ErrorKind::UnknownFormat => pick(lang, "Неизвестный формат", "Unknown format"),
@@ -169,7 +173,7 @@ pub fn mode_of(index: usize) -> SoundMode {
 /// One row of the Sound list; the chosen mode is marked with `>`.
 pub fn mode_row_text(index: usize, mode: SoundMode, lang: Lang) -> String {
     let name = if index == 0 {
-        pick(lang, "Игровой - Symphonia", "Gaming - Symphonia")
+        "Gaming - Symphonia lite"
     } else {
         pick(lang, "Профессиональный - ULTRA HD", "Professional - ULTRA HD")
     };
@@ -182,8 +186,8 @@ fn mode_help(mode: SoundMode, lang: Lang) -> &'static str {
     match mode {
         SoundMode::Gaming => pick(
             lang,
-            "Symphonia, общий вывод Android, 32-бит float. Бережёт батарею и процессор, пока вы играете.",
-            "Symphonia, Android shared output, 32-bit float. Easy on battery and CPU while you play.",
+            "Symphonia lite: общий вывод Android, float32 (резерв: I16). Приоритет — экономия батареи и CPU.",
+            "Symphonia lite: Android shared output, float32 (I16 fallback). Prioritizes battery and CPU efficiency.",
         ),
         SoundMode::Professional => pick(
             lang,
@@ -328,6 +332,8 @@ pub fn render(v: &View) -> String {
                     (Repeat::One, Lang::En) => "ONE",
                 }
             ));
+            line(format!("B|{}|[ {}: {} ]", ID_STREAMER,
+                pick(lang, "СТРИМЕР", "STREAMER"), u8::from(v.streamer)));
             line(format!("T|{}", RULE));
             line(format!(
                 "H|{}|{}|{}|{}",
@@ -352,9 +358,8 @@ pub fn render(v: &View) -> String {
         Screen::Library => {
             line(format!("T|{}", pick(lang, "МУЗЫКА", "MUSIC LIBRARY")));
             line(format!("B|{}|[ {}: {} ]", ID_FOLDERS, pick(lang, "ПАПКИ", "FOLDERS"), u8::from(v.folders)));
-            line(format!("Q|{}", pick(lang, "ПОИСК", "SEARCH")));
+            line(format!("Q|{}|{}", pick(lang, "ПОИСК", "SEARCH"), clean(v.query)));
             if !v.query.is_empty() {
-                line(format!("T|{} {}", pick(lang, "Поиск:", "Search:"), clean(v.query)));
                 line(format!("B|{}|[ {} ]", ID_CLEAR_SEARCH, pick(lang, "СБРОС ПОИСКА", "CLEAR SEARCH")));
             }
             if let Some(folder) = v.folder {
@@ -465,6 +470,7 @@ mod tests {
             note: Note::None,
             list_len: 3,
             folders: false,
+            streamer: false,
             folder: None,
             query: "",
             mode: SoundMode::Gaming,
@@ -523,6 +529,17 @@ mod tests {
     }
 
     #[test]
+    fn streamer_and_inline_search_follow_text_protocol() {
+        let mut v = view(Screen::Player, Lang::Ru);
+        assert!(render(&v).contains("[ СТРИМЕР: 0 ]"));
+        v.streamer = true;
+        assert!(render(&v).contains("[ СТРИМЕР: 1 ]"));
+        v.screen = Screen::Library;
+        v.query = "Wolf|夜";
+        assert!(render(&v).contains("Q|ПОИСК|Wolf|夜\n"));
+    }
+
+    #[test]
     fn row_text_preserves_unicode_and_flattens_line_breaks() {
         let track = Track { uri: "1".into(), title: "Волк\n🐺".into(), artist: "A\rB".into(), ..Track::default() };
         assert_eq!(item_text(&track, Lang::Ru), "Волк 🐺 — A B");
@@ -552,10 +569,12 @@ mod tests {
 
     #[test]
     fn mode_rows_mark_the_chosen_mode() {
-        assert_eq!(mode_row_text(0, SoundMode::Gaming, Lang::En), "> Gaming - Symphonia");
+        assert_eq!(mode_row_text(0, SoundMode::Gaming, Lang::En), "> Gaming - Symphonia lite");
         assert_eq!(mode_row_text(1, SoundMode::Gaming, Lang::En), "  Professional - ULTRA HD");
-        assert_eq!(mode_row_text(0, SoundMode::Professional, Lang::Ru), "  Игровой - Symphonia");
+        assert_eq!(mode_row_text(0, SoundMode::Professional, Lang::Ru), "  Gaming - Symphonia lite");
         assert_eq!(mode_row_text(1, SoundMode::Professional, Lang::Ru), "> Профессиональный - ULTRA HD");
+        assert_eq!(mode_row_text(0, SoundMode::Gaming, Lang::Ru), "> Gaming - Symphonia lite");
+        assert_eq!(mode_row_text(0, SoundMode::Professional, Lang::En), "  Gaming - Symphonia lite");
         assert_eq!(mode_of(0), SoundMode::Gaming);
         assert_eq!(mode_of(1), SoundMode::Professional);
     }

@@ -1,0 +1,46 @@
+# BLACK WOOF — приёмка перед Stable
+
+Только внешние проверки: не добавлять логи, счётчики, разрешения или диагностические файлы в приложение. Не менять звуковой тракт ради измерений.
+
+## Подтверждено на данный момент
+
+- [CI #86](https://github.com/WolfCody/BlackWoof/actions/runs/49162458248): 126/126 host tests, APK 1 209 037 байт, проверки APK и повторяемость native/DEX пройдены для df5e5cb.
+- Сообщение владельца от 14 декабря 2026 (UTC+5): режим стримера и фоновое воспроизведение работают на его HyperOS. Это smoke test, не измерение энергопотребления и не проверка каждого режима/выхода.
+
+- [CI #90](https://github.com/WolfCody/BlackWoof/actions/runs/49164532750): 129/129 host tests, APK 1 209 037 байт, проверки APK пройдены для 36043f7 (PR #13). Новый кандидат требует своей проверки.
+
+## Короткий тест на телефоне
+
+| Сценарий | Ожидаемый результат | Результат |
+|---|---|---|
+| Gaming — Symphonia lite, игра + музыка 30 мин | Нет обрывов, музыка играет в фоне | Не измерено |
+| Экран выключен, пауза/возобновление | Нет зависания, трек продолжается с позиции | Не проверено |
+| Перемотка во время паузы | Остаётся на паузе, позиция меняется | Не проверено |
+| Плитка, холодный запуск | Последний доступный трек запускается по нажатию | Не проверено |
+| Системная запись с режимом стримера 0/1 | Внутренний звук плеера исключён при 1; остальной звук зависит от рекордера | Частично: подтверждение владельца |
+| Professional, EQ off, доступный DAC | Нет сбоев; точность проверяется отдельно от слуха | Не проверено |
+| Потеря аудиофокуса и возврат | Корректная пауза/возобновление | Не проверено |
+| Первый запуск после чистой установки | Системный запрос доступа, после выдачи нет автоматического воспроизведения или сканирования до МУЗЫКА | Не проверено |
+| Отказ, возврат из диалога, поворот, повторный запуск | Без повторного автоматического диалога в процессе; МУЗЫКА позволяет запросить доступ | Не проверено |
+| Отзыв разрешения, удалённый файл | Нет падения; понятное сообщение | Не проверено |
+
+## Замеры (по три повтора, одинаковые условия)
+
+Использовать `bash scripts/measure_device.sh gaming` и аналогичные снимки idle/paused/Professional через ADB. CPU snapshot и PSS не являются средней энергией; заряд относится ко всему телефону. Для сравнения использовать одинаковое устройство, громкость, трек, выход, игру, экран, температуру, время и состояние батареи. Не сбрасывать системную статистику.
+
+| Сборка/commit | Сценарий | Длительность | CPU (снимки/среднее, указать метод) | PSS KiB | Заряд начало/конец | Обрывы |
+|---|---|---|---|---|---|---|
+| baseline | game only | | | | | |
+| baseline | game + Gaming | | | | | |
+| candidate | game only | | | | | |
+| candidate | game + Symphonia lite | | | | | |
+
+Финальная приёмка: зелёный CI итогового commit, отсутствие регрессий по проверенным сценариям, измерения без заявлений о неподтверждённой экономии и решение владельца о выпуске.
+
+Additional mode isolation acceptance: change Professional -> Gaming while opening, playing and paused; then return to Professional. Try deleting/revoking the current URI before a switch: the old output must not remain active. Check actual supported DAC rate/precision and Flat/off EQ; the 384 kHz/32-bit host fixture is not a claim that the phone supports that output. For the idle Gaming path confirm no Professional callback/ring using external profiling if available; no runtime diagnostics added.
+
+ULTRA HD rumble report: release blocker until the owner can compare the affected track and time in Gaming and Professional at the same modest volume, Flat/off EQ, with the original output route (speaker/wired/Bluetooth/USB) and a second route if possible. Record whether it occurs at start/resume, periodically or at the same musical position. Try the 200 ms priming candidate; no requirement to reproduce at high volume. If still present, investigate actual granted format/rate, hardware underruns, source and route before adding any DSP. No diagnosis or physical validation claimed.
+
+Bluetooth clarification: compare a known clean FLAC and the affected recording, identical section/volume, EQ off, same Bluetooth route in both modes; also try speaker or wired/USB if available. Note negotiated Bluetooth codec if Android exposes it, and whether the artifact repeats at a fixed track time. Optionally disable headphone EQ/spatial/ANC effects one at a time to isolate the route. Do not infer DAC resolution from AAudio PCM format. Avoid high-volume test tones. PR #16 initial commit 98d86f6 passed [CI #96](https://github.com/WolfCody/BlackWoof/actions/runs/49165870516) with 138 tests; added low-frequency/silence/float tests require fresh CI. Report remains open until device verification.
+
+Rapid switching click: compare next/previous, repeated track changes, seek and sound-mode switching over Bluetooth at modest volume; test clean FLAC with EQ off and speaker/wired output if available. The 5 ms edge-ramp candidate changes only transition samples on physical Professional output and may add bounded switch delay. Check no clipped track start, stuck output or new click, and record whether it is heard in Gaming too. Device verification pending.
