@@ -179,7 +179,17 @@ impl Decoder {
 
     /// Discards about `frames` frames from the current position (restoring a saved position
     /// by decoding forward: no seek API is involved, so a damaged index cannot break it).
+    #[cfg(test)]
     pub fn skip_frames(&mut self, frames: u64) -> Result<(), Error> {
+        self.skip_frames_until(frames, &|| false).map(|_| ())
+    }
+
+    /// Returns false when stopped. Checking between packets avoids making Next/Stop wait
+    /// for a long saved-position restore. Normal decoding and FLAC verification are unchanged.
+    pub fn skip_frames_until(&mut self, frames: u64, should_stop: &dyn Fn() -> bool) -> Result<bool, Error> {
+        if should_stop() {
+            return Ok(false);
+        }
         let mut left = frames.saturating_mul(u64::from(self.info.channels)) as usize;
         if self.scratch_ready {
             if self.scratch.len() <= left {
@@ -191,6 +201,9 @@ impl Decoder {
             }
         }
         while left > 0 && !self.ended {
+            if should_stop() {
+                return Ok(false);
+            }
             match self.step()? {
                 Step::Samples => {
                     if self.scratch.len() <= left {
@@ -204,7 +217,7 @@ impl Decoder {
                 Step::End => self.ended = true,
             }
         }
-        Ok(())
+        Ok(!should_stop())
     }
 
     /// Decodes the next packet of the chosen track into `scratch`.
@@ -486,6 +499,21 @@ mod tests {
             let want = pcm_value(24, 5_000 + (i / 2) as u32, (i % 2) as u16);
             assert_eq!(f64::from(*s) * scale, f64::from(want), "sample {i}");
         }
+    }
+
+    #[test]
+    fn saved_position_restore_can_stop_between_packets() {
+        let _g = lock_fd();
+        let mut dec = Decoder::open(open_temp(&flac_verbatim_bytes(96_000, 2, 24, 20_000))).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let done = dec.skip_frames_until(18_000, &|| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            n == 3
+        }).unwrap();
+        assert!(!done);
+        assert_eq!(calls.get(), 3);
+        assert!(!dec.ended);
     }
 
     #[test]

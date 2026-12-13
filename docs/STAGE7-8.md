@@ -1,6 +1,8 @@
 # BLACK WOOF — Stage 7 / Stage 8 validation
 
-The last verified baseline is [CI #49](https://github.com/WolfCody/BlackWoof/actions/runs/48951775263), commit 0ef2f9c: 102 host tests passed, APK 1,151,616 bytes, native library 1,046,432 bytes, DEX 21,256 bytes. These are baseline measurements, not results for the new changes.
+The pre-optimization baseline is [CI #49](https://github.com/WolfCody/BlackWoof/actions/runs/48951775263), commit 0ef2f9c: 102 host tests passed, APK 1,151,616 bytes, native library 1,046,432 bytes, DEX 21,256 bytes. These are baseline measurements, not results for the new changes.
+
+The latest verified complete build before the tile is [CI #54](https://github.com/WolfCody/BlackWoof/actions/runs/49152845478), commit 7b443a9: 107 host tests passed, APK 1,159,808 bytes, native library 1,050,832 bytes, DEX 21,256 bytes. Combined tile + Gaming CI #57 passed 108 Rust tests but failed javac; not an APK result. [CI #59](https://github.com/WolfCody/BlackWoof/actions/runs/49153463465) (d8c74ec) passed all 108 tests and APK checks after both build fixes: APK 1,159,885 bytes, native 1,051,008 bytes, DEX 24,496 bytes. See [ROADMAP.md](ROADMAP.md) for the remaining gates.
 
 ## Stage 7: external performance measurements
 
@@ -17,8 +19,9 @@ Record CPU, total PSS, APK size, time to first sound, time to pause/resume, play
 - [ ] Local MP3, FLAC, WAV, OGG, mono and stereo; unsupported/corrupt files do not crash.
 - [ ] Next/Previous, shuffle, repeat off/all/one, natural end, missing file and restored position.
 - [ ] Background playback, lock screen, headset controls, notification, audio focus and calls.
+- [ ] Quick Settings tile: cold start, pause/resume, no-track and revoked URI, screen off and HyperOS battery restrictions.
 - [ ] Gaming while a game is running; pause/resume and output changes.
 - [ ] Professional 16/24/32-bit PCM, EQ bypass, presets, USB DAC if available, shared fallback, unplug/reconnect.
 - [ ] Stage 7 before/after measurements recorded; no new runtime logs, permissions, saved settings or dependencies.
 
-Status: implementation and host tests proposed; new CI and physical-device acceptance remain pending. The app does not have a user-facing seek control yet; restoring a position decodes forward. No release acceptance is claimed.
+Status: Gaming PCM reuse was merged and passed CI #54; combined tile APK passed CI #59; subsequent hardening changes need their own green CI. Device measurements and physical-device acceptance remain pending. The app does not have a user-facing seek control yet; restoring a position decodes forward. No release acceptance is claimed.

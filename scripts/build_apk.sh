@@ -44,12 +44,11 @@ for tool in "$BT/aapt2" "$BT/d8" "$BT/zipalign" "$BT/apksigner" "$ANDROID_JAR" \
 done
 command -v keytool >/dev/null || { echo "ERROR: keytool (JDK) not on PATH"; exit 1; }
 
-LOCKED=""
-if [ -f "$ROOT/Cargo.lock" ]; then
-  LOCKED="--locked"
-else
-  echo "WARNING: Cargo.lock is not committed; dependency versions are not pinned."
+if [ ! -f "$ROOT/Cargo.lock" ]; then
+  echo "ERROR: Cargo.lock is required; do not build with floating dependencies." >&2
+  exit 1
 fi
+LOCKED="--locked"
 
 hash_of() { sha256sum "$1" | cut -d' ' -f1; }
 

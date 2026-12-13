@@ -31,10 +31,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -57,8 +57,10 @@ jobs:
         env:
           UPDATE_LOCK: ${{ inputs.update_lock }}
         run: |
-          if [ ! -f Cargo.lock ]; then
-            echo "::warning::Cargo.lock is not committed. It is generated now and does not pin dependency versions across separate runs. Commit it from the build artifact."
+          if [ ! -f Cargo.lock ] && [ "$UPDATE_LOCK" != "true" ]; then
+            echo "::error::Cargo.lock is required. Use the explicit update_lock workflow only to regenerate it."
+            exit 1
+          elif [ ! -f Cargo.lock ]; then
             cargo generate-lockfile
           elif [ "$UPDATE_LOCK" = "true" ]; then
             echo "::warning::update_lock requested: packages missing from Cargo.lock are added, versions already locked stay. Review the difference and commit Cargo.lock from the build artifact."
@@ -163,14 +165,14 @@ jobs:
           echo "== log feature graph (for inspection)"
           cargo tree --target aarch64-linux-android -e features -i log ${LOCKED:?LOCKED is not set} | tee build/log-features.txt
           echo "== log facade policy (strict: one version, max_level_off enabled)"
-          cargo build -p xtask --release
+          cargo build -p xtask --release ${LOCKED:?LOCKED is not set}
           cargo metadata --format-version 1 --filter-platform aarch64-linux-android ${LOCKED:?LOCKED is not set} | ./target/release/xtask check-log-facade | tee build/log-policy.txt
 
       - name: Summary
         if: always()
         run: |
           {
-            echo "## BLACK WOOF Stage 2"
+            echo "## BLACK WOOF — build and acceptance checks"
             echo
             echo "### Host tests"
             echo '```'
@@ -183,9 +185,9 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload build outputs
-        if: always()
-        uses: actions/upload-artifact@v4
+      - name: Upload verified build outputs
+        if: success()
+        uses: actions/upload-artifact@v6
         with:
           name: blackwoof-stage2
           if-no-files-found: warn
@@ -199,3 +201,18 @@ jobs:
             test-output.txt
             build-output.txt
             verify-output.txt
+
+      - name: Upload failure diagnostics (no installable APK)
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: blackwoof-diagnostics
+          if-no-files-found: warn
+          path: |
+            Cargo.lock
+            test-output.txt
+            build-output.txt
+            verify-output.txt
+            build/deps.txt
+            build/log-features.txt
+            build/log-policy.txt

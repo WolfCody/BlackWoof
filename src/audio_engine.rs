@@ -371,11 +371,14 @@ impl Engine {
         ));
         let thread_shared = Arc::clone(&shared);
         let factory = Arc::clone(&self.factory);
+        // Publish the session before any observer can read it, even for a tiny or invalid file.
+        // The worker can run immediately, but state()/position_ms() wait for this short lock.
+        let mut session = lock(&self.session);
         let handle = thread::Builder::new()
             .name("bw-audio".to_string())
             .spawn(move || thread_main(thread_shared, file, factory, start_ms))
             .map_err(|_| Error::new(ErrorKind::Internal))?;
-        *lock(&self.session) = Some(Session { shared, handle });
+        *session = Some(Session { shared, handle });
         Ok(())
     }
 
@@ -472,7 +475,13 @@ fn play_track(
     shared.set_rate(info.sample_rate);
     if start_ms > 0 {
         // Restoring a saved position: a failure only means starting from where we are.
-        let _ = dec.skip_frames(start_ms * u64::from(info.sample_rate) / 1000);
+        let frames = start_ms.saturating_mul(u64::from(info.sample_rate)) / 1000;
+        if matches!(dec.skip_frames_until(frames, &|| shared.flags().0), Ok(false)) {
+            return Ok(State::Stopped);
+        }
+    }
+    if shared.flags().0 {
+        return Ok(State::Stopped);
     }
     let mut sink = factory(shared.mode);
     sink.open(info)?;
@@ -504,6 +513,9 @@ fn pump(
 ) -> Result<State, Error> {
     shared.set_state(State::Playing);
     loop {
+        if shared.flags().0 {
+            return Ok(State::Stopped);
+        }
         buf.clear();
         let read = dec.read(buf, CHUNK_FRAMES);
         eq.process(buf);
@@ -953,6 +965,31 @@ mod tests {
         let seen = lock(&events);
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0], (State::Failed, error));
+    }
+
+    #[test]
+    fn observer_can_read_the_current_session_even_on_immediate_failure() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = Arc::new(engine(&rec, Cfg::default()));
+        let weak = Arc::downgrade(&e);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        e.set_observer(Arc::new(move |state, _| {
+            if let Some(engine) = weak.upgrade() {
+                lock(&recorded).push((state, engine.state().0));
+            }
+        }));
+        e.play(open_temp(&b"invalid audio\n".repeat(100))).unwrap();
+        assert_eq!(wait_final(&e, 20).0, State::Failed);
+        // Wait for the observer itself, not only the state written before it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while lock(&seen).is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(*lock(&seen), vec![(State::Failed, State::Failed)]);
+        e.shutdown();
     }
 
     #[test]
