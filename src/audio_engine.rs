@@ -536,11 +536,7 @@ fn play_track(
         // would also make the saved progress inaccurate.
         let frames = start_ms.saturating_mul(u64::from(info.sample_rate)) / 1000;
         let should_stop = || shared.flags().0;
-        let restored = if shared.mode == SoundMode::Gaming {
-            dec.skip_frames_lite_until(frames, &should_stop)
-        } else {
-            dec.skip_frames_until(frames, &should_stop)
-        };
+        let restored = dec.skip_frames_until(frames, &should_stop);
         if shared.flags().0 || !restored? {
             return Ok(State::Stopped);
         }

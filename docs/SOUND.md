@@ -188,3 +188,7 @@ Deep / Wave is a suggested voicing inspired by the owner's description of Forsch
 ### Granted-rate ring allocation
 
 Professional negotiation uses a one-frame placeholder ring until the actual device rate is known. Before the first callback start, it installs a ring holding 500 ms of interleaved f64 PCM at the granted rate; the callback object and edge ramp remain intact. Stereo 48 kHz ring storage is 384,000 bytes versus the old 3,596,288 bytes (384 kHz plus 32,768 frames). This is a buffer allocation comparison, not a measured process RSS or battery saving. The 200 ms prime target, 500 ms steady fill, precision, negotiation preferences, callback behavior and resampling are unchanged. A failed candidate's disconnect flag is reset only before another open attempt, after its stream has closed. Host and physical-device validation remain distinct.
+
+### Exact position restore without discarded PCM copies
+
+Both Gaming and Professional decode every skipped packet in sequence, preserving codec state and full-stream verification. Whole discarded packets no longer need conversion/interleaving to f64; only the packet containing the requested position is trimmed and retained. The skipped-sample counter stays u64. No index seeking or sample-rate/precision changes. Tests compare the restored tail against uninterrupted PCM across packet boundaries (including beyond EOF and u64::MAX) and assert correct good/bad FLAC MD5 verdicts even after skipping audio. Seek CPU/time improvement is not yet measured; decoding itself is still necessary.

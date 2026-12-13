@@ -231,30 +231,20 @@ impl Decoder {
         self.skip_frames_until(frames, &|| false).map(|_| ())
     }
 
-    /// Returns false when stopped. Checking between packets avoids making Next/Stop wait
-    /// for a long saved-position restore. Normal decoding and FLAC verification are unchanged.
+    /// Returns false when stopped. Every skipped packet still goes through the codec,
+    /// including FLAC verification, but whole discarded packets need no f64 copy.
+    /// Count remaining samples in u64 rather than truncating on a 32-bit target.
     pub fn skip_frames_until(&mut self, frames: u64, should_stop: &dyn Fn() -> bool) -> Result<bool, Error> {
-        self.skip_frames_impl(frames, should_stop, false)
-    }
-
-    /// Gaming-only restoration: still decode every packet to preserve codec state,
-    /// but avoid interleaving/converting packets whose samples will all be discarded.
-    /// A verified stream always keeps the original path.
-    pub fn skip_frames_lite_until(&mut self, frames: u64, should_stop: &dyn Fn() -> bool) -> Result<bool, Error> {
-        self.skip_frames_impl(frames, should_stop, !self.verify)
-    }
-
-    fn skip_frames_impl(&mut self, frames: u64, should_stop: &dyn Fn() -> bool, lite: bool) -> Result<bool, Error> {
         if should_stop() {
             return Ok(false);
         }
-        let mut left = frames.saturating_mul(u64::from(self.info.channels)) as usize;
+        let mut left = frames.saturating_mul(u64::from(self.info.channels));
         if self.scratch_ready {
-            if self.scratch.len() <= left {
-                left -= self.scratch.len();
+            if self.scratch.len() as u64 <= left {
+                left -= self.scratch.len() as u64;
                 self.scratch_ready = false;
             } else {
-                self.scratch.drain(..left);
+                self.scratch.drain(..left as usize);
                 left = 0;
             }
         }
@@ -262,13 +252,12 @@ impl Decoder {
             if should_stop() {
                 return Ok(false);
             }
-            let step = if lite { self.step_discarding(&mut left)? } else { self.step()? };
-            match step {
+            match self.step_discarding(&mut left)? {
                 Step::Samples => {
-                    if self.scratch.len() <= left {
-                        left -= self.scratch.len();
+                    if self.scratch.len() as u64 <= left {
+                        left -= self.scratch.len() as u64;
                     } else {
-                        self.scratch.drain(..left);
+                        self.scratch.drain(..left as usize);
                         self.scratch_ready = true;
                         left = 0;
                     }
@@ -286,7 +275,7 @@ impl Decoder {
 
     // Whole discarded packets still go through the codec and format checks.
     // On a partial packet, leave conversion and trimming to the original code.
-    fn step_discarding(&mut self, discard: &mut usize) -> Result<Step, Error> {
+    fn step_discarding(&mut self, discard: &mut u64) -> Result<Step, Error> {
         let mut failures: u32 = 0;
         loop {
             let packet = match self.format.next_packet() {
@@ -339,7 +328,7 @@ impl Decoder {
                     }
                     self.scratch.clear();
                     if *discard != 0 {
-                        let samples = buf.frames().saturating_mul(channels as usize);
+                        let samples = (buf.frames() as u64).saturating_mul(u64::from(channels));
                         if samples <= *discard {
                             *discard -= samples;
                             return Ok(Step::Samples);
@@ -574,34 +563,54 @@ mod tests {
     }
 
     #[test]
-    fn lite_restore_matches_original_samples_across_packet_boundaries() {
+    fn restore_matches_uninterrupted_pcm_across_packet_boundaries() {
         let _g = lock_fd();
         for bytes in [
             flac_verbatim_bytes(96_000, 2, 24, 20_000),
             wav_bytes(44_100, 1, 20_000),
         ] {
-            for frames in [0, 1, 4096, 8192, 12345, 20_000, 25_000] {
-                let mut original = Decoder::open(open_temp(&bytes)).unwrap();
-                let mut lite = Decoder::open(open_temp(&bytes)).unwrap();
-                assert!(original.skip_frames_until(frames, &|| false).unwrap());
-                assert!(lite.skip_frames_lite_until(frames, &|| false).unwrap());
-                let (expected, original_error) = drain(&mut original);
-                let (actual, lite_error) = drain(&mut lite);
-                assert_eq!(original_error, lite_error);
-                assert!(original_error.is_none());
-                assert_eq!(actual, expected, "seek at {frames}");
+            let mut original = Decoder::open(open_temp(&bytes)).unwrap();
+            let channels = original.info().channels as usize;
+            let (expected, original_error) = drain(&mut original);
+            assert!(original_error.is_none());
+            for verify in [false, true] {
+                for frames in [0, 1, 4096, 8192, 12345, 20_000, 25_000, u64::MAX] {
+                    let mut dec = Decoder::open_with(open_temp(&bytes), verify).unwrap();
+                    assert!(dec.skip_frames_until(frames, &|| false).unwrap());
+                    let (actual, err) = drain(&mut dec);
+                    assert!(err.is_none());
+                    let offset = frames.saturating_mul(channels as u64).min(expected.len() as u64) as usize;
+                    assert_eq!(actual.as_slice(), &expected[offset..], "seek at {frames}, verify={verify}");
+                }
             }
         }
     }
 
     #[test]
-    fn lite_restore_discards_full_packets_without_f64_copy() {
+    fn verified_restore_keeps_full_flac_checksum_including_skipped_audio() {
+        let _g = lock_fd();
+        for wrong in [false, true] {
+            let mut md5 = flac_md5(2, 24, 20_000);
+            if wrong { md5[3] ^= 0x40; }
+            let bytes = flac_verbatim_with_md5(96_000, 2, 24, 20_000, md5);
+            for frames in [1, 8192, 12345, 20_000, u64::MAX] {
+                let mut dec = Decoder::open_with(open_temp(&bytes), true).unwrap();
+                assert!(dec.skip_frames_until(frames, &|| false).unwrap());
+                let (_, err) = drain(&mut dec);
+                assert!(err.is_none());
+                assert_eq!(dec.checksum_failed(), wrong, "seek at {frames}");
+            }
+        }
+    }
+
+    #[test]
+    fn restore_discards_full_packets_without_f64_copy() {
         let _g = lock_fd();
         let bytes = flac_verbatim_bytes(96_000, 2, 24, 20_000);
         let mut dec = Decoder::open(open_temp(&bytes)).unwrap();
         let first_samples = dec.scratch.len();
         dec.scratch_ready = false;
-        let mut left = 16_000 * 2 - first_samples;
+        let mut left = 16_000u64 * 2 - first_samples as u64;
         let before = left;
         assert!(matches!(dec.step_discarding(&mut left).unwrap(), Step::Samples));
         assert!(left < before);
@@ -609,12 +618,12 @@ mod tests {
     }
 
     #[test]
-    fn lite_restore_can_cancel_and_resume_at_a_packet_boundary() {
+    fn restore_can_cancel_and_resume_at_a_packet_boundary() {
         let _g = lock_fd();
         let bytes = flac_verbatim_bytes(96_000, 2, 24, 20_000);
         let mut dec = Decoder::open(open_temp(&bytes)).unwrap();
         let calls = std::cell::Cell::new(0);
-        let done = dec.skip_frames_lite_until(18_000, &|| {
+        let done = dec.skip_frames_until(18_000, &|| {
             let n = calls.get() + 1;
             calls.set(n);
             n == 3
