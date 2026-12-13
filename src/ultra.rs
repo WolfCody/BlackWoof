@@ -41,6 +41,9 @@ use crate::error::{Error, ErrorKind};
 
 /// How far ahead of the speaker the engine decodes, in milliseconds.
 pub const FILL_MS: usize = 500;
+/// Reserve real PCM before starting/resuming a callback stream. Music playback does not
+/// need game-like startup latency; the existing 500 ms steady-state limit is unchanged.
+const PRIME_MS: usize = 200;
 /// The ring can hold the fill target at the highest supported rate plus one write.
 const RING_FRAMES: usize = MAX_RATE as usize * FILL_MS / 1000 + 32_768;
 /// The callback converts in pieces of at most this many frames (its scratch buffer).
@@ -495,10 +498,14 @@ impl Open {
         self.pending.len() - self.pending_at
     }
 
-    /// Never start an empty callback stream just because the engine called start before write.
-    /// One available PCM block is enough; short tracks are handled by drain as well.
-    fn start_buffered<D: Device>(&mut self, dev: &mut D) -> Result<(), Error> {
-        if self.start_requested && !self.running && self.pipe.level() > 0 {
+    /// Prime with real PCM before exposing the stream to the real-time callback.
+    /// At EOF, drain may start a shorter buffer; do not pad or discard source samples.
+    fn start_buffered<D: Device>(&mut self, dev: &mut D, eof: bool) -> Result<(), Error> {
+        let channels = self.input.channels as usize;
+        let prime = (self.granted.rate as usize * PRIME_MS / 1000).max(1) * channels;
+        let level = self.pipe.level();
+        if self.start_requested && !self.running && level > 0
+            && (eof || level >= prime.min(self.target())) {
             if !dev.start() {
                 return Err(Error::new(ErrorKind::OutputControl));
             }
@@ -572,7 +579,7 @@ impl<D: Device> Sink for UltraSink<D> {
             return Err(Error::new(ErrorKind::OutputControl));
         };
         o.start_requested = true;
-        o.start_buffered(&mut self.dev)
+        o.start_buffered(&mut self.dev, false)
     }
 
     fn pause(&mut self) -> Result<(), Error> {
@@ -603,7 +610,7 @@ impl<D: Device> Sink for UltraSink<D> {
         // Converted audio the ring could not take last time goes first.
         loop {
             o.flush_pending();
-            o.start_buffered(&mut self.dev)?;
+            o.start_buffered(&mut self.dev, false)?;
             if o.pending_left() == 0 {
                 break;
             }
@@ -622,7 +629,7 @@ impl<D: Device> Sink for UltraSink<D> {
                 let target = o.target();
                 let taken = o.pipe.push(samples, target);
                 if taken > 0 {
-                    o.start_buffered(&mut self.dev)?;
+                    o.start_buffered(&mut self.dev, false)?;
                     return Ok(taken / channels);
                 }
                 if Instant::now() >= deadline || self.dev.failed() {
@@ -635,7 +642,7 @@ impl<D: Device> Sink for UltraSink<D> {
                 // and holds back the next write, which keeps the memory bounded.
                 resample.process(samples, &mut o.pending)?;
                 o.flush_pending();
-                o.start_buffered(&mut self.dev)?;
+                o.start_buffered(&mut self.dev, false)?;
                 Ok(frames)
             }
         }
@@ -664,7 +671,7 @@ impl<D: Device> Sink for UltraSink<D> {
         // Short resampled tracks may produce their first samples only during flush.
         o.flush_pending();
         o.start_requested = true;
-        if o.start_buffered(&mut self.dev).is_err() || !o.running {
+        if o.start_buffered(&mut self.dev, true).is_err() || !o.running {
             return;
         }
         let mut waited = 0u64;
@@ -1422,20 +1429,62 @@ mod tests {
     }
 
     #[test]
-    fn start_waits_until_first_pcm_is_queued() {
+    fn start_waits_for_a_real_pcm_reserve_and_preserves_every_sample() {
         let dev = FakeDevice::usb_dac();
         let running = Arc::clone(&dev.running);
+        let callbacks = Arc::clone(&dev.callbacks);
+        let captured = Arc::clone(&dev.captured);
         let mut sink = UltraSink::new(dev);
         sink.open(stereo(48_000)).unwrap();
+        let frames = 48_000 * PRIME_MS / 1000;
+        let input = pattern(frames * 2);
         sink.start().unwrap();
         assert!(!running.load(Ordering::SeqCst));
         sink.pause().unwrap(); // no Android pause request for a stream that never started
-        assert_eq!(sink.write(&pattern(960)).unwrap(), 480);
+        assert_eq!(sink.write(&input[..960]).unwrap(), 480);
         assert!(!running.load(Ordering::SeqCst));
         sink.start().unwrap();
+        assert!(!running.load(Ordering::SeqCst));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        // The producer may stall after the first block without causing a callback underrun.
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(sink.write(&input[960..input.len()-2]).unwrap(), frames - 481);
+        assert!(!running.load(Ordering::SeqCst));
+        assert_eq!(sink.write(&input[input.len()-2..]).unwrap(), 1);
         assert!(running.load(Ordering::SeqCst));
         sink.drain(&|| false);
         sink.close();
+        assert_eq!(captured.lock().unwrap().samples, input);
+    }
+
+    #[test]
+    fn short_native_track_drains_without_waiting_for_full_prime() {
+        let dev = FakeDevice::usb_dac();
+        let running = Arc::clone(&dev.running);
+        let captured = Arc::clone(&dev.captured);
+        let mut sink = UltraSink::new(dev);
+        sink.open(stereo(48_000)).unwrap();
+        sink.start().unwrap();
+        let input = pattern(200);
+        assert_eq!(sink.write(&input).unwrap(), 100);
+        assert!(!running.load(Ordering::SeqCst));
+        sink.drain(&|| false);
+        sink.close();
+        assert_eq!(captured.lock().unwrap().samples, input);
+    }
+
+    #[test]
+    fn stopping_during_priming_does_not_start_the_callback() {
+        let dev = FakeDevice::usb_dac();
+        let callbacks = Arc::clone(&dev.callbacks);
+        let mut sink = UltraSink::new(dev);
+        sink.open(stereo(48_000)).unwrap();
+        sink.start().unwrap();
+        assert_eq!(sink.write(&pattern(200)).unwrap(), 100);
+        sink.drain(&|| true);
+        sink.close();
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
     }
 
     #[test]
