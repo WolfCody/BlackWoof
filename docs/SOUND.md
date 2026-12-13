@@ -87,7 +87,9 @@ What is checked automatically (`cargo test --lib`):
 
 1. The file's own sample rate, exclusive mode, formats in the order 32-bit integer
    (Android 12+), float, packed 24-bit integer, and whatever the device prefers. The granted
-   stream's actual format, rate and sharing mode are read back from AAudio. The transport is
+   stream's actual format, rate and sharing mode are read back from AAudio. If it is too
+   narrow for the source, the remaining format requests are tried before reopening the best
+   observed fallback in that tier. Unknown precision seeks I32, without claiming bit-perfect. The transport is
    classified as bit-perfect only when source precision is known, the granted output format can
    carry every source bit, and the stream is exclusive at the source rate. A 24-bit source
    requires I24 or I32; a 32-bit source requires I32. F32 carries at most 24 significant bits,
@@ -145,3 +147,7 @@ The owner should test on Android 15 / ARM64: both modes, a 16-bit/44.1 kHz and a
 pause/resume and switching the mode in the middle of a track; unplugging the DAC; the
 equalizer (a change is heard after about half a second in Professional); and whether other
 apps' sounds are muted while Professional mode plays in exclusive mode.
+
+## ULTRA HD precision selection and startup candidate
+
+The Rust stream selector now checks actual granted bit depth in each existing rate/sharing tier. It keeps the original priority (source-rate exclusive, native-rate exclusive, native-rate shared) and tries other format requests if a grant is narrower than the source. A lower-precision fallback is explicitly not bit-perfect. Streams outside the supported output rate ceiling are rejected. Initial stream startup waits until real PCM is queued, including very short resampled files that only produce output during drain. No artificial upsampling, dither, extra DSP or changes to Gaming, the f64 ring, EQ, resampler filter, JNI or Java. Host regression tests model downgraded grants, fallback choice and startup; audible results and actual hardware format negotiation still require device testing.
