@@ -44,6 +44,7 @@ pub trait Sink {
     /// Write the remaining part of one immutable decoded chunk. The default keeps the
     /// existing sink contract; Gaming can reuse its converted PCM across partial writes.
     /// Offset is in interleaved samples, not frames. Offset zero begins a new chunk.
+    fn begin_chunk(&mut self) {}
     fn write_chunk(&mut self, samples: &[f64], offset: usize) -> Result<usize, Error> {
         self.write(&samples[offset..])
     }
@@ -353,6 +354,10 @@ impl Engine {
 
     /// Like `play`, but starts `start_ms` milliseconds into the track (restoring a position).
     pub fn play_at(&self, file: File, start_ms: u64) -> Result<(), Error> {
+        self.play_at_with_pause(file, start_ms, false)
+    }
+
+    pub fn play_at_with_pause(&self, file: File, start_ms: u64, paused: bool) -> Result<(), Error> {
         let _serial = lock(&self.serial);
         let previous = lock(&self.session).take();
         if let Some(previous) = previous {
@@ -369,6 +374,7 @@ impl Engine {
             self.mode(),
             start_ms,
         ));
+        if paused { shared.set_pause(true); }
         let thread_shared = Arc::clone(&shared);
         let factory = Arc::clone(&self.factory);
         // Publish the session before any observer can read it, even for a tiny or invalid file.
@@ -513,7 +519,10 @@ fn pump(
 ) -> Result<State, Error> {
     shared.set_state(State::Playing);
     loop {
-        if shared.flags().0 {
+        if shared.mode == SoundMode::Gaming {
+            // Do not decode or run EQ for another chunk after a pause request.
+            if gate(shared, sink, info, pb)? == Flow::Stop { return Ok(State::Stopped); }
+        } else if shared.flags().0 {
             return Ok(State::Stopped);
         }
         buf.clear();
@@ -582,6 +591,7 @@ fn write_all(
     let channels = info.channels as usize;
     let mut offset = 0usize;
     let mut idle = 0u32;
+    sink.begin_chunk();
     while offset < samples.len() {
         if gate(shared, sink, info, pb)? == Flow::Stop {
             return Ok(Flow::Stop);

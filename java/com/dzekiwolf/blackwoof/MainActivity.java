@@ -1,6 +1,11 @@
 package com.dzekiwolf.blackwoof;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.widget.EditText;
+import android.widget.SeekBar;
+import android.content.res.ColorStateList;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -42,6 +47,14 @@ public final class MainActivity extends Activity {
     private String screenKey = "";
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean renderQueued = new AtomicBoolean();
+    private SeekBar progressBar;
+    private TextView progressTime;
+    private String progressUri = "";
+    private String dragUri = "";
+    private boolean dragging;
+    private final Runnable progressTick = new Runnable() {
+        @Override public void run() { refreshProgress(); }
+    };
 
     /** Called from Rust (through JNI) when what the screen shows has changed. */
     static void onUiChanged() {
@@ -105,6 +118,8 @@ public final class MainActivity extends Activity {
         if (current == this) {
             current = null;
         }
+        uiHandler.removeCallbacks(progressTick);
+        dragging = false;
         super.onPause();
     }
 
@@ -184,6 +199,7 @@ public final class MainActivity extends Activity {
             if (list != null) {
                 ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
             }
+            refreshProgress();
             return;
         }
         String[] lines = screen.split("\n");
@@ -208,6 +224,10 @@ public final class MainActivity extends Activity {
         }
         lastScreen = screen;
         screenKey = nextKey;
+        uiHandler.removeCallbacks(progressTick);
+        progressBar = null;
+        progressTime = null;
+        dragging = false;
         host.removeAllViews();
         list = null;
         for (String line : lines) {
@@ -228,6 +248,17 @@ public final class MainActivity extends Activity {
                                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 }
                 host.addView(row);
+            } else if (line.startsWith("Q|")) {
+                final String caption = line.substring(2);
+                TextView search = label("[ " + caption + " ]", color);
+                search.setMinHeight(dp(48));
+                search.setGravity(Gravity.CENTER_VERTICAL);
+                search.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View view) { openSearch(caption); }
+                });
+                host.addView(search);
+            } else if (line.startsWith("P|")) {
+                addProgress(color);
             } else if (line.startsWith("LIST|")) {
                 list = new ListView(this);
                 list.setDivider(null);
@@ -246,6 +277,72 @@ public final class MainActivity extends Activity {
                 }
             }
         }
+        refreshProgress();
+    }
+
+    private void openSearch(String caption) {
+        final EditText field = new EditText(this);
+        field.setSingleLine(true);
+        field.setHint(caption);
+        field.setTextColor(GRAY);
+        field.setHintTextColor(GRAY);
+        field.setTypeface(Typeface.MONOSPACE);
+        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(caption).setView(field)
+                .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        if (Native.LOADED) Native.nativeSearch(field.getText().toString());
+                    }
+                }).setNegativeButton(android.R.string.cancel, null).create();
+        dialog.show();
+    }
+
+    private void addProgress(int color) {
+        progressBar = new SeekBar(this);
+        progressBar.setMax(1000);
+        ColorStateList tint = ColorStateList.valueOf(color);
+        progressBar.setProgressTintList(tint);
+        progressBar.setThumbTintList(tint);
+        progressTime = label("", color);
+        host.addView(progressBar);
+        host.addView(progressTime);
+        progressBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onStartTrackingTouch(SeekBar bar) {
+                dragging = true;
+                dragUri = progressUri;
+                uiHandler.removeCallbacks(progressTick);
+            }
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                // No JNI call or decoding for every movement of the thumb.
+            }
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                dragging = false;
+                if (current == MainActivity.this && Native.LOADED && !dragUri.isEmpty()) {
+                    apply(Native.nativeSeek(dragUri, bar.getProgress()));
+                }
+                refreshProgress();
+            }
+        });
+    }
+
+    private void refreshProgress() {
+        uiHandler.removeCallbacks(progressTick);
+        if (current != this || progressBar == null || dragging || !Native.LOADED) return;
+        String raw = Native.nativeProgress();
+        String[] parts = raw == null ? new String[0] : raw.split("\\|", 6);
+        if (parts.length != 6) {
+            progressUri = "";
+            progressBar.setEnabled(false);
+            progressBar.setProgress(0);
+            progressTime.setText("--:-- / --:--");
+            return;
+        }
+        progressUri = parts[5];
+        progressBar.setEnabled("1".equals(parts[1]));
+        progressBar.setProgress(Math.max(0, id(parts[0])));
+        progressTime.setText(parts[3] + " / " + parts[4]);
+        // One small read per second only on the visible playing screen. No background timer.
+        if ("1".equals(parts[2])) uiHandler.postDelayed(progressTick, 1000);
     }
 
     private static int id(String text) {

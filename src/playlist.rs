@@ -3,12 +3,14 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Track {
     /// Content URI the platform can open (MediaStore item or a URI handed over by Android).
     pub uri: String,
     pub title: String,
     pub artist: String,
+    pub folder: String,
+    pub duration_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,7 +214,7 @@ mod tests {
     fn queue() -> Playlist {
         let mut p = Playlist::new();
         p.set_tracks((0..4).map(|i| Track {
-            uri: i.to_string(), title: i.to_string(), artist: String::new(),
+            uri: i.to_string(), title: i.to_string(), ..Track::default(),
         }).collect(), Some("0"));
         p
     }

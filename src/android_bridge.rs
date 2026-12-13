@@ -29,7 +29,7 @@ use crate::guard::silence_panics;
 use crate::playback_controller::{Controller, Followup, Platform};
 
 /// Increase when the Java <-> native contract changes.
-const API_VERSION: i32 = 6;
+const API_VERSION: i32 = 7;
 
 type JniEnv = *mut c_void;
 type JniClass = *mut c_void;
@@ -179,6 +179,15 @@ impl Platform for AndroidPlatform {
                 .ok()
         })
         .unwrap_or(false)
+    }
+
+    fn duration_ms(&self, uri: &str) -> u64 {
+        with_env(|env, c| {
+            let uri = env.new_string(uri).ok()?;
+            let value = env.call_static_method(&class_of(&c.platform), "durationMs",
+                "(Ljava/lang/String;)J", &[JValue::Object(&uri)]).ok()?.j().ok()?;
+            Some(value.max(0) as u64)
+        }).unwrap_or(0)
     }
 
     fn display_name(&self, uri: &str) -> Option<String> {
@@ -398,4 +407,27 @@ pub extern "system" fn Java_com_dzekiwolf_blackwoof_Native_nativeShutdown(
         controller().shutdown();
         0
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_dzekiwolf_blackwoof_Native_nativeSearch<'local>(
+    mut env: JNIEnv<'local>, _class: JClass<'local>, query: JString<'local>,
+) -> i32 {
+    int_call(|| { if let Some(query) = read_string(&mut env, &query) { controller().search(&query); } 0 })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_dzekiwolf_blackwoof_Native_nativeProgress<'local>(
+    env: JNIEnv<'local>, _class: JClass<'local>,
+) -> jstring {
+    silence_panics();
+    let text = catch_unwind(AssertUnwindSafe(|| controller().progress())).unwrap_or_default();
+    make_string(&env, text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_dzekiwolf_blackwoof_Native_nativeSeek<'local>(
+    mut env: JNIEnv<'local>, _class: JClass<'local>, uri: JString<'local>, fraction: i32,
+) -> i32 {
+    int_call(|| read_string(&mut env, &uri).map_or(0, |uri| controller().seek(&uri, fraction)))
 }

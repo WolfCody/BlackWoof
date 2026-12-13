@@ -32,3 +32,7 @@ Cargo --locked → AAPT2 base resources + R.java → javac → d8 → zip → zi
 ## Rust-first UI and queue optimization
 
 Rust supplies the exact screen identity (`V|...`) and row count (`LIST|n`) in a single snapshot. The Java renderer uses that count without further JNI count calls, coalesces pending UI events, retains unchanged view trees, and restores scrolling only within the same screen. Rows are still requested on demand, not copied into a second library. The JNI export count stays 13; `nativeItemCount` remains available for compatibility. Sequential queue order is implicit; only Shuffle allocates a permutation. Android framework objects (Activity, Service, TileService, Notification, MediaSession, ContentResolver) stay in thin Java adapters; moving their calls to JNI would not remove the framework or automatically improve performance. No new dependency.
+
+## Library filters and progress (JNI v7)
+
+Rust owns filtering, folder groups, duration/seek target, time formatting and queue mapping. Android supplies relative_path (API 29+) or parent of _data (API 28) and duration via MediaStore; the Activity renders native controls and runs a single visible-only one-second progress callback. Three additional JNI exports; no background UI polling. Seek restarts the decoder at the chosen position; no change to ULTRA HD DSP. Gaming skips decoding a new chunk while paused and reuses converted PCM even after a zero-progress retry. Verify device CPU/battery before claiming savings.
