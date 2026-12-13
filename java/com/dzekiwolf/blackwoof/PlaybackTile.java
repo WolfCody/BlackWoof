@@ -47,9 +47,12 @@ public final class PlaybackTile extends TileService {
     static void playbackChanged() {
         final PlaybackTile tile = listening;
         if (tile != null) {
-            tile.handler.post(() -> {
-                if (listening == tile) {
-                    tile.refresh();
+            tile.handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (listening == tile) {
+                        tile.refresh();
+                    }
                 }
             });
         }
