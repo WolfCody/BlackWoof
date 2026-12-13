@@ -531,7 +531,8 @@ fn play_track(
     let info = dec.info();
     shared.set_rate(info.sample_rate);
     if start_ms > 0 {
-        // Restoring a saved position: a failure only means starting from where we are.
+        // Never hide decoder errors during a seek: playback from a wrong position
+        // would also make the saved progress inaccurate.
         let frames = start_ms.saturating_mul(u64::from(info.sample_rate)) / 1000;
         let should_stop = || shared.flags().0;
         let restored = if shared.mode == SoundMode::Gaming {
@@ -539,7 +540,7 @@ fn play_track(
         } else {
             dec.skip_frames_until(frames, &should_stop)
         };
-        if matches!(restored, Ok(false)) {
+        if shared.flags().0 || !restored? {
             return Ok(State::Stopped);
         }
     }

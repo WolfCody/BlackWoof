@@ -498,6 +498,9 @@ impl Resample {
             self.run_chunk(out, Some(expected))?;
             rounds += 1;
         }
+        if self.total_out != expected {
+            return Err(internal());
+        }
         self.pending.clear();
         Ok(())
     }
