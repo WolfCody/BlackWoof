@@ -3,7 +3,7 @@ package com.dzekiwolf.blackwoof;
 /** JNI entry points of libblackwoof.so. All decisions live in Rust; these only carry input. */
 final class Native {
     /** Must match API_VERSION in src/android_bridge.rs. */
-    static final int API_VERSION = 6;
+    static final int API_VERSION = 7;
 
     static final boolean LOADED;
 
@@ -77,4 +77,7 @@ final class Native {
     static native int nativeSave();
 
     static native int nativeShutdown();
+    static native int nativeSearch(String query);
+    static native String nativeProgress();
+    static native int nativeSeek(String uri, int fraction);
 }

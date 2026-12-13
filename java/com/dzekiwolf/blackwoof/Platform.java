@@ -65,7 +65,7 @@ final class Platform {
 
     /**
      * One query, made only when the user opens the list or presses refresh: id, title and
-     * artist, one track per line, fields separated by a tab. Null if the query failed.
+     * artist, folder and duration, one track per line, tab separated. Null if the query failed.
      */
     static String queryTracks() {
         Context context = app;
@@ -79,7 +79,9 @@ final class Platform {
                     new String[] {
                             MediaStore.Audio.Media._ID,
                             MediaStore.Audio.Media.TITLE,
-                            MediaStore.Audio.Media.ARTIST },
+                            MediaStore.Audio.Media.ARTIST,
+                            Build.VERSION.SDK_INT >= 29 ? "relative_path" : "_data",
+                            MediaStore.Audio.Media.DURATION },
                     MediaStore.Audio.Media.IS_MUSIC + " != 0",
                     null,
                     MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC");
@@ -90,7 +92,9 @@ final class Platform {
             while (cursor.moveToNext()) {
                 out.append(cursor.getLong(0)).append('\t')
                         .append(clean(cursor.getString(1))).append('\t')
-                        .append(clean(cursor.getString(2))).append('\n');
+                        .append(clean(cursor.getString(2))).append('\t')
+                        .append(clean(folder(cursor.getString(3)))).append('\t')
+                        .append(Math.max(0L, cursor.getLong(4))).append('\n');
             }
             return out.toString();
         } catch (Exception e) {
@@ -99,6 +103,25 @@ final class Platform {
             if (cursor != null) {
                 cursor.close();
             }
+        }
+    }
+
+    private static String folder(String path) {
+        if (path == null) return "";
+        if (Build.VERSION.SDK_INT >= 29) return path;
+        int slash = path.lastIndexOf('/');
+        return slash < 0 ? "" : path.substring(0, slash);
+    }
+
+    /** Only for a restored or externally opened item whose duration is not cached. */
+    static long durationMs(String uri) {
+        Context context = app;
+        if (context == null) return 0;
+        try (Cursor cursor = context.getContentResolver().query(Uri.parse(uri),
+                new String[] { MediaStore.Audio.Media.DURATION }, null, null, null)) {
+            return cursor != null && cursor.moveToFirst() ? Math.max(0L, cursor.getLong(0)) : 0;
+        } catch (Exception e) {
+            return 0;
         }
     }
 

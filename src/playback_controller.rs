@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::audio_engine::{Engine, State};
+use std::collections::BTreeMap;
 use crate::equalizer::{EqPreset, BANDS};
 use crate::error::ErrorKind;
 use crate::fd::take_fd;
@@ -19,6 +20,7 @@ use crate::ui::{
     self, Lang, Note, Screen, View, ID_BACK, ID_EQ, ID_EQ_DOWN1, ID_EQ_DOWN3, ID_EQ_PRESETS,
     ID_EQ_RESET, ID_EQ_TOGGLE, ID_EQ_UP1, ID_EQ_UP3, ID_ITEM_BASE, ID_LANG, ID_MUSIC, ID_NEXT,
     ID_PLAY_PAUSE, ID_PREV, ID_RED, ID_REFRESH, ID_REPEAT, ID_SHUFFLE, ID_SOUND, EQ_PRESETS, MODES,
+    ID_FOLDERS, ID_CLEAR_SEARCH,
 };
 
 /// Effects returned to Java: things only an Activity or Service can do.
@@ -54,10 +56,12 @@ const DUCK_GAIN: f32 = 0.3;
 pub trait Platform: Send + Sync {
     /// Opens `uri` for reading and returns a detached descriptor (ownership moves to Rust).
     fn open_fd(&self, uri: &str) -> Option<i32>;
-    /// One line per track: `id<TAB>title<TAB>artist`. `None` if the query failed.
+    /// One line per track: `id<TAB>title<TAB>artist<TAB>folder<TAB>duration_ms`.
+    /// `None` if the query failed.
     fn query_tracks(&self) -> Option<String>;
     fn has_audio_permission(&self) -> bool;
     fn display_name(&self, uri: &str) -> Option<String>;
+    fn duration_ms(&self, _uri: &str) -> u64 { 0 }
     fn show_session(&self, state: i32, title: &str, artist: &str, actions: i32);
     fn stop_service(&self);
     fn request_focus(&self);
@@ -69,6 +73,9 @@ pub trait Platform: Send + Sync {
 pub enum Followup {
     Advance,
 }
+
+#[derive(Clone)]
+enum LibraryRow { Track(usize), Folder(String, usize) }
 
 struct Core {
     dir: Option<PathBuf>,
@@ -86,6 +93,11 @@ struct Core {
     eq_sel: usize,
     library_loading: bool,
     library_note: Note,
+    library_loaded: bool,
+    folders: bool,
+    folder: Option<String>,
+    query: String,
+    visible: Vec<LibraryRow>,
 }
 
 #[derive(Default)]
@@ -120,6 +132,11 @@ impl Controller {
                 eq_sel: 0,
                 library_loading: false,
                 library_note: Note::None,
+                library_loaded: false,
+                folders: false,
+                folder: None,
+                query: String::new(),
+                visible: Vec::new(),
             })),
         }
     }
@@ -141,7 +158,7 @@ impl Controller {
         }
         let dir = PathBuf::from(dir);
         if let Some(last) = storage::load(&dir) {
-            core.current = Some(Track { uri: last.uri, title: last.title, artist: last.artist });
+            core.current = Some(Track { uri: last.uri, title: last.title, artist: last.artist, ..Track::default() });
             core.restore_ms = last.position_ms;
         }
         core.dir = Some(dir);
@@ -163,12 +180,26 @@ impl Controller {
                     core.playlist.set_shuffle(on);
                 }
                 ID_REPEAT => core.playlist.cycle_repeat(),
-                ID_MUSIC | ID_REFRESH => out.effects = self.open_library(&mut core),
+                ID_MUSIC | ID_REFRESH => out.effects = self.open_library(&mut core, id == ID_REFRESH),
+                ID_FOLDERS if core.screen == Screen::Library => {
+                    core.folders = !core.folders;
+                    core.folder = None;
+                    Self::rebuild_visible(&mut core);
+                }
+                ID_CLEAR_SEARCH if core.screen == Screen::Library => {
+                    core.query.clear();
+                    Self::rebuild_visible(&mut core);
+                }
                 ID_BACK => {
-                    core.screen = match core.screen {
-                        Screen::EqPresets => Screen::Equalizer,
-                        Screen::Equalizer => Screen::Sound,
-                        _ => Screen::Player,
+                    if core.screen == Screen::Library && core.folder.is_some() {
+                        core.folder = None;
+                        Self::rebuild_visible(&mut core);
+                    } else {
+                        core.screen = match core.screen {
+                            Screen::EqPresets => Screen::Equalizer,
+                            Screen::Equalizer => Screen::Sound,
+                            _ => Screen::Player,
+                        };
                     }
                 }
                 ID_SOUND => core.screen = Screen::Sound,
@@ -198,8 +229,21 @@ impl Controller {
                             core.screen = Screen::Equalizer;
                         }
                         Screen::Sound => out = self.choose_mode(&mut core, row),
-                        Screen::Library if core.library_loading => {},
-                        Screen::Library => out.start = Self::select(&mut core, row),
+                        Screen::Library if core.library_loading || core.library_note == Note::Denied => {},
+                        Screen::Library => {
+                            if Self::filtered(&core) {
+                                match core.visible.get(row).cloned() {
+                                    Some(LibraryRow::Track(index)) => out.start = Self::select(&mut core, index),
+                                    Some(LibraryRow::Folder(folder, _)) => {
+                                        core.folder = Some(folder);
+                                        Self::rebuild_visible(&mut core);
+                                    }
+                                    None => {}
+                                }
+                            } else {
+                                out.start = Self::select(&mut core, row);
+                            }
+                        }
                         Screen::Player => {},
                     }
                 }
@@ -208,10 +252,7 @@ impl Controller {
         }
         let mut effects = out.effects;
         if let Some((track, at)) = out.start {
-            effects |= self.start(track, at);
-            if out.pause_after {
-                self.engine.pause();
-            }
+            effects |= self.start_with_pause(track, at, out.pause_after);
         }
         self.platform.ui_changed();
         effects
@@ -233,7 +274,7 @@ impl Controller {
     /// Android asked BLACK WOOF to open an audio file (ACTION_VIEW).
     pub fn open_external(&self, uri: &str) -> i32 {
         let title = self.platform.display_name(uri).map(|n| strip_extension(&n)).unwrap_or_default();
-        let track = Track { uri: uri.to_string(), title, artist: String::new() };
+        let track = Track { uri: uri.to_string(), title, ..Track::default() };
         {
             let mut core = self.core();
             core.current = Some(track.clone());
@@ -348,7 +389,7 @@ impl Controller {
                     }
                 }
                 State::Stopped => {
-                    let pos = self.position(&core);
+                    let pos = self.engine.position_ms();
                     core.restore_ms = pos;
                     self.save(&core, pos);
                     self.platform.stop_service();
@@ -435,6 +476,9 @@ impl Controller {
             repeat: core.playlist.repeat(),
             note: if core.screen == Screen::Library { core.library_note } else { core.note },
             list_len: Self::rows(&core),
+            folders: core.folders,
+            folder: core.folder.as_deref(),
+            query: &core.query,
             mode: self.engine.mode(),
             eq: self.engine.eq().get(),
             eq_sel: core.eq_sel,
@@ -460,6 +504,12 @@ impl Controller {
                     core.lang,
                 )
             }
+            Screen::Library if core.library_loading || core.library_note == Note::Denied => String::new(),
+            Screen::Library if Self::filtered(&core) => match core.visible.get(index) {
+                Some(LibraryRow::Track(i)) => core.playlist.track(*i).map(|t| ui::item_text(t, core.lang)).unwrap_or_default(),
+                Some(LibraryRow::Folder(name, count)) => ui::folder_text(name, *count, core.lang),
+                None => String::new(),
+            },
             Screen::Player | Screen::Library => match core.playlist.track(index) {
                 Some(track) => ui::item_text(track, core.lang),
                 None => String::new(),
@@ -477,9 +527,85 @@ impl Controller {
             Screen::Sound => MODES,
             Screen::Equalizer => BANDS,
             Screen::EqPresets => EQ_PRESETS,
-            Screen::Library if core.library_loading => 0,
+            Screen::Library if core.library_loading || core.library_note == Note::Denied => 0,
+            Screen::Library if Self::filtered(core) => core.visible.len(),
             Screen::Player | Screen::Library => core.playlist.len(),
         }
+    }
+
+    fn filtered(core: &Core) -> bool {
+        core.folders || !core.query.is_empty()
+    }
+
+    // Only explicit UI input or a completed library query builds this view. The playback
+    // queue itself never changes when filtering, and the unfiltered list needs no index array.
+    fn rebuild_visible(core: &mut Core) {
+        core.visible = Vec::new();
+        if !Self::filtered(core) || core.library_loading { return; }
+        let query = core.query.to_lowercase();
+        let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
+        for i in 0..core.playlist.len() {
+            let Some(track) = core.playlist.track(i) else { continue };
+            if !query.is_empty() && !track.title.to_lowercase().contains(&query) { continue; }
+            if core.folders {
+                if let Some(folder) = &core.folder {
+                    if &track.folder != folder { continue; }
+                } else {
+                    *groups.entry(&track.folder).or_default() += 1;
+                    continue;
+                }
+            }
+            core.visible.push(LibraryRow::Track(i));
+        }
+        core.visible.extend(groups.into_iter().map(|(name, count)| LibraryRow::Folder(name.to_owned(), count)));
+    }
+
+    pub fn search(&self, query: &str) {
+        {
+            let mut core = self.core();
+            if core.screen != Screen::Library { return; }
+            core.query = query.trim().chars().take(256).collect();
+            core.folder = None;
+            Self::rebuild_visible(&mut core);
+        }
+        self.platform.ui_changed();
+    }
+
+    /// Read only, no disk access. Android requests this only while the player is visible.
+    pub fn progress(&self) -> String {
+        let core = self.core();
+        if core.screen != Screen::Player { return String::new(); }
+        let Some(track) = &core.current else { return String::new(); };
+        let duration = track.duration_ms;
+        let state = self.engine.state().0;
+        let pos = if duration > 0 { self.position(&core).min(duration) } else { self.position(&core) };
+        let fraction = if duration == 0 { 0 } else { pos.saturating_mul(1000) / duration };
+        format!("{}|{}|{}|{}|{}|{}", fraction, u8::from(duration > 0),
+            u8::from(matches!(state, State::Playing | State::Opening)), ui::time_text(pos),
+            if duration == 0 { "--:--".into() } else { ui::time_text(duration) }, track.uri)
+    }
+
+    /// Commit a single seek on release. Unknown duration and stale track gestures are ignored.
+    pub fn seek(&self, uri: &str, fraction: i32) -> i32 {
+        let (track, at, paused) = {
+            let mut core = self.core();
+            if core.screen != Screen::Player || !(0..=1000).contains(&fraction) { return 0; }
+            let Some(track) = core.current.clone() else { return 0; };
+            if track.uri != uri || track.duration_ms == 0 { return 0; }
+            let at = (track.duration_ms.saturating_mul(fraction as u64) / 1000).min(track.duration_ms.saturating_sub(1));
+            let state = self.engine.state().0;
+            if !state.is_active() {
+                core.restore_ms = at;
+                self.save(&core, at);
+                drop(core);
+                self.platform.ui_changed();
+                return 0;
+            }
+            (track, at, state == State::Paused)
+        };
+        let effects = self.start_with_pause(track, at, paused);
+        self.platform.ui_changed();
+        effects
     }
 
     // ---- internals ---------------------------------------------------------------------
@@ -544,13 +670,14 @@ impl Controller {
         Some((track, 0))
     }
 
-    fn open_library(&self, core: &mut Core) -> i32 {
+    fn open_library(&self, core: &mut Core, refresh: bool) -> i32 {
         core.screen = Screen::Library;
         if !self.platform.has_audio_permission() {
             core.library_note = Note::Denied;
+            core.library_loaded = false;
             return EFFECT_REQUEST_PERMISSION;
         }
-        self.load_library(core);
+        if refresh || !core.library_loaded { self.load_library(core); }
         0
     }
 
@@ -575,9 +702,19 @@ impl Controller {
                     Ok(Some(tracks)) => {
                         core.library_note = if tracks.is_empty() { Note::Empty } else { Note::None };
                         let current = core.current.as_ref().map(|t| t.uri.clone());
+                        if let Some(track) = core.current.as_mut() {
+                            if let Some(found) = tracks.iter().find(|t| t.uri == track.uri) {
+                                track.duration_ms = found.duration_ms;
+                            }
+                        }
                         core.playlist.set_tracks(tracks, current.as_deref());
+                        core.library_loaded = true;
+                        Self::rebuild_visible(&mut core);
                     }
-                    Ok(None) => core.library_note = Note::Denied,
+                    Ok(None) => {
+                        core.library_note = Note::Denied;
+                        core.library_loaded = false;
+                    }
                     Err(_) => core.library_note = Note::Error(ErrorKind::Internal),
                 }
             }
@@ -592,6 +729,11 @@ impl Controller {
 
     /// Opens the file and hands the descriptor to the engine. Called without the core lock.
     fn start(&self, track: Track, start_ms: u64) -> i32 {
+        self.start_with_pause(track, start_ms, false)
+    }
+
+    fn start_with_pause(&self, mut track: Track, start_ms: u64, paused: bool) -> i32 {
+        if track.duration_ms == 0 { track.duration_ms = self.platform.duration_ms(&track.uri); }
         let Some(fd) = self.platform.open_fd(&track.uri) else {
             self.set_note(Note::Unavailable);
             return 0;
@@ -603,18 +745,21 @@ impl Controller {
                 return 0;
             }
         };
-        if let Err(e) = self.engine.play_at(file, start_ms) {
+        if let Err(e) = self.engine.play_at_with_pause(file, start_ms, paused) {
             self.set_note(Note::Error(e.kind));
             return 0;
         }
         {
             let mut core = self.core();
             core.note = Note::None;
+            if let Some(current) = core.current.as_mut() {
+                if current.uri == track.uri { current.duration_ms = track.duration_ms; }
+            }
             core.restore_ms = 0;
             core.auto_paused = false;
             self.save(&core, start_ms);
         }
-        self.platform.request_focus();
+        if !paused { self.platform.request_focus(); }
         EFFECT_START_SERVICE
     }
 
@@ -639,8 +784,7 @@ impl Controller {
     /// after a track ended by itself, otherwise the live position.
     fn position(&self, core: &Core) -> u64 {
         match self.engine.state().0 {
-            State::Idle => core.restore_ms,
-            State::Ended => 0,
+            State::Idle | State::Ended | State::Stopped | State::Failed => core.restore_ms,
             _ => self.engine.position_ms(),
         }
     }
@@ -663,11 +807,11 @@ fn write_last(dir: &Path, track: &Track, position_ms: u64) {
     let _ = storage::save(dir, &last);
 }
 
-/// `id<TAB>title<TAB>artist` per line (see `Platform::query_tracks`).
+/// `id<TAB>title<TAB>artist<TAB>folder<TAB>duration_ms` (older three-field rows accepted).
 fn parse_tracks(text: &str) -> Vec<Track> {
     text.lines()
         .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
+            let mut fields = line.splitn(5, '\t');
             let id = fields.next()?.trim();
             if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -681,6 +825,8 @@ fn parse_tracks(text: &str) -> Vec<Track> {
                 uri: format!("content://media/external/audio/media/{}", id),
                 title,
                 artist,
+                folder: fields.next().unwrap_or("").trim_end_matches('/').to_owned(),
+                duration_ms: fields.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
             })
         })
         .collect()
@@ -723,7 +869,7 @@ mod tests {
             self.queries.fetch_add(1, Ordering::SeqCst);
             *self.query_thread.lock().unwrap() = Some(std::thread::current().id());
             let _gate = self.query_gate.lock().unwrap();
-            Some("1\tOne\tA\n2\tTwo\tB\n".to_string())
+            Some("1\tOne\tA\tMusic/Rock/\t34000\n2\tTwo\tB\tMusic/Other/\t34000\n".to_string())
         }
         fn has_audio_permission(&self) -> bool {
             true
@@ -799,6 +945,70 @@ mod tests {
         assert_eq!(platform.queries.load(Ordering::SeqCst), 1);
         assert_ne!(*platform.query_thread.lock().unwrap(), Some(std::thread::current().id()));
         assert_eq!(c.item(0), "One — A");
+        c.shutdown();
+    }
+
+    #[test]
+    fn folder_and_title_filters_map_back_to_original_queue_without_rescan() {
+        let _g = lock_fd();
+        let (c, platform) = controller(1_500_000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        c.click(ID_FOLDERS);
+        assert_eq!(c.item_count(), 2);
+        assert!(c.item(0).contains("Music/Other"));
+        c.click(ID_ITEM_BASE);
+        assert_eq!(c.item(0), "Two — B");
+        c.search("ONE");
+        assert_eq!(c.item_count(), 1);
+        c.click(ID_ITEM_BASE);
+        assert_eq!(c.item(0), "One — A");
+        c.click(ID_ITEM_BASE);
+        assert_eq!(c.core().current.as_ref().unwrap().uri, "content://media/external/audio/media/1");
+        c.click(ID_MUSIC);
+        assert_eq!(platform.queries.load(Ordering::SeqCst), 1);
+        c.shutdown();
+    }
+
+    #[test]
+    fn seek_checks_identity_and_keeps_paused_playback_paused() {
+        let _g = lock_fd();
+        let (c, platform) = controller(1_500_000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        c.click(ID_ITEM_BASE);
+        wait_for(&c, State::Playing);
+        let uri = "content://media/external/audio/media/1";
+        assert!(c.progress().ends_with(uri));
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        let before = platform.opens.load(Ordering::SeqCst);
+        assert_eq!(c.seek("content://wrong", 500), 0);
+        assert_eq!(c.seek(uri, -1), 0);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), before);
+        assert_eq!(c.seek(uri, 500), EFFECT_START_SERVICE);
+        wait_for(&c, State::Paused);
+        assert_eq!(c.engine().position_ms(), 17_000);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), before + 1);
+        assert!(c.progress().starts_with("500|1|0|00:17|00:34|"));
+        c.command(CMD_PLAY);
+        wait_for(&c, State::Playing);
+        c.shutdown();
+    }
+
+    #[test]
+    fn seek_of_inactive_track_changes_resume_position_without_opening_audio() {
+        let (c, platform) = controller(1_000);
+        c.core().current = Some(Track {
+            uri: "content://test/last".into(), duration_ms: 60_000, ..Track::default()
+        });
+        assert_eq!(c.seek("content://test/last", 250), 0);
+        assert_eq!(c.core().restore_ms, 15_000);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), 0);
+        assert!(c.progress().starts_with("250|1|0|00:15|01:00|"));
+        c.core().current.as_mut().unwrap().duration_ms = 0;
+        assert_eq!(c.seek("content://test/last", 500), 0);
+        assert_eq!(c.core().restore_ms, 15_000);
         c.shutdown();
     }
 

@@ -41,9 +41,10 @@ pub trait Sink {
     /// Blocking write of interleaved samples (32-bit float, nominal range -1.0..=1.0).
     /// Returns the number of FRAMES accepted, which may be fewer than offered.
     fn write(&mut self, samples: &[f64]) -> Result<usize, Error>;
-    /// Write the remaining part of one immutable decoded chunk. The default keeps the
-    /// existing sink contract; Gaming can reuse its converted PCM across partial writes.
-    /// Offset is in interleaved samples, not frames. Offset zero begins a new chunk.
+    /// Start a new immutable decoded chunk (including chunks of identical length).
+    fn begin_chunk(&mut self) {}
+    /// Write the remaining samples. Offset zero can repeat when the device is busy.
+    /// The default leaves the existing sink contract unchanged.
     fn write_chunk(&mut self, samples: &[f64], offset: usize) -> Result<usize, Error> {
         self.write(&samples[offset..])
     }
@@ -353,6 +354,10 @@ impl Engine {
 
     /// Like `play`, but starts `start_ms` milliseconds into the track (restoring a position).
     pub fn play_at(&self, file: File, start_ms: u64) -> Result<(), Error> {
+        self.play_at_with_pause(file, start_ms, false)
+    }
+
+    pub fn play_at_with_pause(&self, file: File, start_ms: u64, paused: bool) -> Result<(), Error> {
         let _serial = lock(&self.serial);
         let previous = lock(&self.session).take();
         if let Some(previous) = previous {
@@ -369,6 +374,7 @@ impl Engine {
             self.mode(),
             start_ms,
         ));
+        if paused { shared.set_pause(true); }
         let thread_shared = Arc::clone(&shared);
         let factory = Arc::clone(&self.factory);
         // Publish the session before any observer can read it, even for a tiny or invalid file.
@@ -511,9 +517,16 @@ fn pump(
     info: StreamInfo,
     pb: &mut Playback,
 ) -> Result<State, Error> {
+    // A seek of a paused track must not announce Playing or write audio before resume.
+    if shared.flags().1 {
+        if gate(shared, sink, info, pb)? == Flow::Stop { return Ok(State::Stopped); }
+    }
     shared.set_state(State::Playing);
     loop {
-        if shared.flags().0 {
+        if shared.mode == SoundMode::Gaming {
+            // Do not decode or run EQ for another chunk after a pause request.
+            if gate(shared, sink, info, pb)? == Flow::Stop { return Ok(State::Stopped); }
+        } else if shared.flags().0 {
             return Ok(State::Stopped);
         }
         buf.clear();
@@ -582,6 +595,7 @@ fn write_all(
     let channels = info.channels as usize;
     let mut offset = 0usize;
     let mut idle = 0u32;
+    sink.begin_chunk();
     while offset < samples.len() {
         if gate(shared, sink, info, pb)? == Flow::Stop {
             return Ok(Flow::Stop);
@@ -989,6 +1003,26 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(*lock(&seen), vec![(State::Failed, State::Failed)]);
+        e.shutdown();
+    }
+
+    #[test]
+    fn starting_paused_does_not_start_or_write_output_until_resume() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg::default());
+        e.play_at_with_pause(open_temp(&wav_bytes(44_100, 2, 44_100)), 100, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while e.state().0 != State::Paused {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(e.position_ms(), 100);
+        assert_eq!(lock(&rec).starts, 0);
+        assert_eq!(lock(&rec).frames, 0);
+        e.resume();
+        assert_eq!(wait_final(&e, 10).0, State::Ended);
+        assert!(lock(&rec).frames > 0);
         e.shutdown();
     }
 

@@ -36,6 +36,8 @@ pub const ID_EQ_UP1: i32 = 16;
 pub const ID_EQ_UP3: i32 = 17;
 pub const ID_EQ_RESET: i32 = 18;
 pub const ID_EQ_PRESETS: i32 = 19;
+pub const ID_FOLDERS: i32 = 20;
+pub const ID_CLEAR_SEARCH: i32 = 21;
 /// List row `i` is reported as `ID_ITEM_BASE + i`.
 pub const ID_ITEM_BASE: i32 = 1000;
 
@@ -77,6 +79,9 @@ pub struct View<'a> {
     pub repeat: Repeat,
     pub note: Note,
     pub list_len: usize,
+    pub folders: bool,
+    pub folder: Option<&'a str>,
+    pub query: &'a str,
     pub mode: SoundMode,
     pub eq: EqSettings,
     /// The band the -3/-1/+1/+3 buttons act on.
@@ -124,6 +129,16 @@ pub fn note_text(note: Note, lang: Lang) -> String {
 }
 
 /// Text of one list row: "Title — Artist"; missing pieces become "Unknown".
+pub fn time_text(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+pub fn folder_text(name: &str, count: usize, lang: Lang) -> String {
+    let name = if name.is_empty() { pick(lang, "Без папки", "Unknown folder") } else { name };
+    format!("[+] {} ({})", clean(name), count)
+}
+
 pub fn item_text(track: &Track, lang: Lang) -> String {
     let unknown = pick(lang, "Неизвестно", "Unknown");
     let title = if track.title.is_empty() { unknown } else { track.title.as_str() };
@@ -272,6 +287,7 @@ pub fn render(v: &View) -> String {
             let artist = if v.artist.is_empty() { dash } else { v.artist };
             line(format!("T|{} {}", pick(lang, "Трек:", "Track:"), clean(title)));
             line(format!("T|{} {}", pick(lang, "Исполнитель:", "Artist:"), clean(artist)));
+            line("P|".to_string());
             line("T|".to_string());
             line(format!(
                 "H|{}|{}|{}|{}|{}|{}",
@@ -335,6 +351,15 @@ pub fn render(v: &View) -> String {
         }
         Screen::Library => {
             line(format!("T|{}", pick(lang, "МУЗЫКА", "MUSIC LIBRARY")));
+            line(format!("B|{}|[ {}: {} ]", ID_FOLDERS, pick(lang, "ПАПКИ", "FOLDERS"), u8::from(v.folders)));
+            line(format!("Q|{}", pick(lang, "ПОИСК", "SEARCH")));
+            if !v.query.is_empty() {
+                line(format!("T|{} {}", pick(lang, "Поиск:", "Search:"), clean(v.query)));
+                line(format!("B|{}|[ {} ]", ID_CLEAR_SEARCH, pick(lang, "СБРОС ПОИСКА", "CLEAR SEARCH")));
+            }
+            if let Some(folder) = v.folder {
+                line(format!("T|{}", folder_text(folder, v.list_len, lang)));
+            }
             line(format!("T|{}", RULE));
             let note = note_text(v.note, lang);
             if !note.is_empty() {
@@ -342,6 +367,8 @@ pub fn render(v: &View) -> String {
             }
             if v.list_len > 0 {
                 line(format!("LIST|{}", v.list_len));
+            } else if !v.query.is_empty() && v.note == Note::None {
+                line(format!("T|{}", pick(lang, "Ничего не найдено", "No matches")));
             }
             line(format!("T|{}", RULE));
             line(format!(
@@ -437,6 +464,9 @@ mod tests {
             repeat: Repeat::Off,
             note: Note::None,
             list_len: 3,
+            folders: false,
+            folder: None,
+            query: "",
             mode: SoundMode::Gaming,
             eq: EqSettings::FLAT,
             eq_sel: 0,
@@ -468,7 +498,7 @@ mod tests {
                                 Screen::EqPresets => "presets",
                             });
                         }
-                        "T" => assert!(parts.len() >= 2, "{line}"),
+                        "T" | "P" | "Q" => assert!(parts.len() >= 2, "{line}"),
                         "B" => {
                             assert!(parts.len() >= 3, "{line}");
                             assert!(parts[1].parse::<i32>().is_ok(), "{line}");
@@ -494,9 +524,9 @@ mod tests {
 
     #[test]
     fn row_text_preserves_unicode_and_flattens_line_breaks() {
-        let track = Track { uri: "1".into(), title: "Волк\n🐺".into(), artist: "A\rB".into() };
+        let track = Track { uri: "1".into(), title: "Волк\n🐺".into(), artist: "A\rB".into(), ..Track::default() };
         assert_eq!(item_text(&track, Lang::Ru), "Волк 🐺 — A B");
-        let blank = Track { uri: "2".into(), title: String::new(), artist: String::new() };
+        let blank = Track { uri: "2".into(), title: String::new(), artist: String::new(), ..Track::default() };
         assert_eq!(item_text(&blank, Lang::En), "Unknown — Unknown");
     }
 

@@ -29,3 +29,10 @@ Status: Gaming PCM reuse was merged and passed CI #54; combined tile APK passed 
 ### Additional Rust-first candidate
 
 Sequential playback no longer allocates an identity permutation (on ARM64, 8 bytes per track of index payload removed, excluding allocator overhead); direct track selection is O(1) when Shuffle is off. Shuffle retains its existing random order. The UI uses Rust's count and screen key, coalesces redundant renders and avoids rebuilding identical view trees. These are structural changes, not measured CPU, PSS or battery results. Check same-size library refresh, EQ row edits, switching screens, repeated events and long lists on Android. The PCM path, EQ precision and Professional resampler/ring are unchanged.
+
+### Gaming energy audit — library and seek candidate
+
+- MediaStore: one initial user-requested scan, explicit refresh; no search-triggered scan or periodic indexing. Folder groups/filtered indices only rebuilt on input or scan completion.
+- Player: one foreground UI progress callback per second during playback, canceled on pause/hidden screen or drag; no timer in the service or Rust engine.
+- Gaming: AAudio blocking POWER_SAVING writes and full buffer remain. New gate prevents an extra decode/EQ chunk after pause; immutable-chunk conversion cache now survives zero-progress retries. Flat EQ already bypasses sample processing. No spin in paused playback (Condvar), bounded retries and sleeps on output stalls.
+- Seek uses existing cancellable decode-forward; cost depends on distance. Fast indexed seek in Gaming is a future separate experiment. No change to ULTRA HD filter, ring, PCM precision or callback. Hardware measurement required for power claims.

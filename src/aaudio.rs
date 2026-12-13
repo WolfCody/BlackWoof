@@ -243,8 +243,11 @@ impl Sink for AAudioSink {
     }
 
     fn write(&mut self, samples: &[f64]) -> Result<usize, Error> {
+        self.begin_chunk();
         self.write_chunk(samples, 0)
     }
+
+    fn begin_chunk(&mut self) { self.prepared = 0; }
 
     fn write_chunk(&mut self, samples: &[f64], offset: usize) -> Result<usize, Error> {
         if self.stream.is_null() || self.channels == 0 || offset > samples.len()
@@ -259,7 +262,7 @@ impl Sink for AAudioSink {
         let used = samples.len() - samples.len() % self.channels;
         // AAudio can accept only part of a write. Convert once for that chunk, then
         // reuse the already converted suffix. Reopening may change the granted format.
-        if offset == 0 || self.prepared != used {
+        if self.prepared != used {
             if self.int16 {
                 self.pcm.clear();
                 self.pcm.extend(samples[..used].iter().map(|&s| f64_to_i16(s)));
