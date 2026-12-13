@@ -769,6 +769,7 @@ impl Controller {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 platform.query_tracks().map(|text| parse_tracks(&text))
             }));
+            let permission = !matches!(&result, Ok(None)) || platform.has_audio_permission();
             let mut core = shared.lock().unwrap_or_else(|e| e.into_inner());
             core.library_loading = false;
             if core.library_note == Note::Loading {
@@ -786,8 +787,12 @@ impl Controller {
                         Self::rebuild_visible(&mut core);
                     }
                     Ok(None) => {
-                        core.library_note = Note::Denied;
+                        // Query errors are not necessarily permission denials.
+                        core.library_note = if permission {
+                            Note::Error(ErrorKind::Internal)
+                        } else { Note::Denied };
                         core.library_loaded = false;
+                        core.visible = Vec::new();
                     }
                     Err(_) => {
                         core.library_note = Note::Error(ErrorKind::Internal);

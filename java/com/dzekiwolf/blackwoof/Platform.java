@@ -72,9 +72,7 @@ final class Platform {
         if (context == null) {
             return null;
         }
-        Cursor cursor = null;
-        try {
-            cursor = context.getContentResolver().query(
+        try (Cursor cursor = context.getContentResolver().query(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                     new String[] {
                             MediaStore.Audio.Media._ID,
@@ -84,7 +82,7 @@ final class Platform {
                             MediaStore.Audio.Media.DURATION },
                     MediaStore.Audio.Media.IS_MUSIC + " != 0",
                     null,
-                    MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC");
+                    MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC")) {
             if (cursor == null) {
                 return null;
             }
@@ -99,10 +97,6 @@ final class Platform {
             return out.toString();
         } catch (Exception e) {
             return null;
-        } finally {
-            if (cursor != null) {
-                cursor.close();
-            }
         }
     }
 
@@ -149,6 +143,10 @@ final class Platform {
     }
 
     private static String clean(String s) {
-        return s == null ? "" : s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
+        if (s == null) return "";
+        // Bound pathological metadata from providers before crossing JNI.
+        int end = Math.min(s.length(), 2048);
+        if (end < s.length() && Character.isHighSurrogate(s.charAt(end - 1))) end--;
+        return s.substring(0, end).replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
     }
 }

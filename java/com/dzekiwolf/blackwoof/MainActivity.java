@@ -5,8 +5,7 @@ import android.widget.EditText;
 import android.widget.SeekBar;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.drawable.GradientDrawable;
-import android.os.Build;
+import android.text.TextUtils;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.inputmethod.EditorInfo;
@@ -335,12 +334,7 @@ public final class MainActivity extends Activity {
         searchField.setTextColor(color);
         searchField.setHintTextColor(color);
         searchField.setBackgroundColor(Color.BLACK);
-        if (Build.VERSION.SDK_INT >= 29) {
-            GradientDrawable cursorDrawable = new GradientDrawable();
-            cursorDrawable.setColor(color);
-            cursorDrawable.setSize(dp(2), dp(20));
-            searchField.setTextCursorDrawable(cursorDrawable);
-        }
+        // Keep the framework cursor: custom cursor drawables can interact poorly with OEM editors.
         searchField.setPadding(0, 0, dp(4), 0);
         searchField.setMinHeight(dp(48));
         searchField.setHint(caption + "...");
@@ -537,6 +531,8 @@ public final class MainActivity extends Activity {
             TextView view = convertView instanceof TextView
                     ? (TextView) convertView : label("", color);
             view.setMinHeight(dp(40));
+            view.setMaxLines(2);
+            view.setEllipsize(TextUtils.TruncateAt.END);
             view.setGravity(Gravity.CENTER_VERTICAL);
             String text = Native.LOADED ? Native.nativeItem(position) : "";
             view.setText(text == null ? "" : text);
