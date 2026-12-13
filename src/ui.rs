@@ -6,6 +6,7 @@
 //!   `S|gray` or `S|red`        text color for the whole screen
 //!   `K|player` or `K|library`  which screen this is (for the Back key); `library` stands for
 //!                              every screen except the player (Sound, Equalizer, Music)
+//!   `V|screen`                 exact Rust screen identity (scroll restoration)
 //!   `T|text`                   plain text
 //!   `B|id|text`                one pressable text
 //!   `H|id|text|id|text|...`    pressable texts side by side
@@ -127,7 +128,16 @@ pub fn item_text(track: &Track, lang: Lang) -> String {
     let unknown = pick(lang, "Неизвестно", "Unknown");
     let title = if track.title.is_empty() { unknown } else { track.title.as_str() };
     let artist = if track.artist.is_empty() { unknown } else { track.artist.as_str() };
-    clean(&format!("{} — {}", title, artist))
+    // One allocation for the visible row; normal metadata needs no second string.
+    let mut row = String::with_capacity(title.len() + " — ".len() + artist.len());
+    for part in [title, " — ", artist] {
+        if part.contains(['\n', '\r']) {
+            row.extend(part.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }));
+        } else {
+            row.push_str(part);
+        }
+    }
+    row
 }
 
 /// Number of rows of the Sound list (the two modes).
@@ -245,6 +255,13 @@ pub fn render(v: &View) -> String {
 
     line(format!("S|{}", if v.red { "red" } else { "gray" }));
     line(format!("K|{}", if v.screen == Screen::Player { "player" } else { "library" }));
+    line(format!("V|{}", match v.screen {
+        Screen::Player => "player",
+        Screen::Library => "music",
+        Screen::Sound => "sound",
+        Screen::Equalizer => "equalizer",
+        Screen::EqPresets => "presets",
+    }));
     line("T|BLACK WOOF".to_string());
     line(format!("T|{}", RULE));
 
@@ -441,6 +458,16 @@ mod tests {
                 for line in lines {
                     let parts: Vec<&str> = line.split('|').collect();
                     match parts[0] {
+                        "V" => {
+                            assert_eq!(parts.len(), 2);
+                            assert_eq!(parts[1], match screen {
+                                Screen::Player => "player",
+                                Screen::Library => "music",
+                                Screen::Sound => "sound",
+                                Screen::Equalizer => "equalizer",
+                                Screen::EqPresets => "presets",
+                            });
+                        }
                         "T" => assert!(parts.len() >= 2, "{line}"),
                         "B" => {
                             assert!(parts.len() >= 3, "{line}");
@@ -463,6 +490,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn row_text_preserves_unicode_and_flattens_line_breaks() {
+        let track = Track { uri: "1".into(), title: "Волк\n🐺".into(), artist: "A\rB".into() };
+        assert_eq!(item_text(&track, Lang::Ru), "Волк 🐺 — A B");
+        let blank = Track { uri: "2".into(), title: String::new(), artist: String::new() };
+        assert_eq!(item_text(&blank, Lang::En), "Unknown — Unknown");
     }
 
     #[test]

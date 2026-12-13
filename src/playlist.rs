@@ -20,7 +20,7 @@ pub enum Repeat {
 
 pub struct Playlist {
     tracks: Vec<Track>,
-    /// Playback order: indices into `tracks`; the identity when shuffle is off.
+    /// Allocated only for shuffled playback. Sequential playback indexes tracks directly.
     order: Vec<usize>,
     /// Position inside `order` of the current track.
     pos: Option<usize>,
@@ -62,8 +62,16 @@ impl Playlist {
     }
 
     pub fn current(&self) -> Option<&Track> {
-        let index = self.pos.map(|p| self.order[p])?;
-        self.tracks.get(index)
+        self.tracks.get(self.current_index()?)
+    }
+
+    fn current_index(&self) -> Option<usize> {
+        let p = self.pos?;
+        if self.shuffle {
+            self.order.get(p).copied()
+        } else {
+            Some(p)
+        }
     }
 
     /// Replaces the tracks. `current_uri` stays current if it is still in the new list.
@@ -78,7 +86,11 @@ impl Playlist {
         if index >= self.tracks.len() {
             return None;
         }
-        self.pos = self.order.iter().position(|&i| i == index);
+        self.pos = if self.shuffle {
+            self.order.iter().position(|&i| i == index)
+        } else {
+            Some(index)
+        };
         self.current()
     }
 
@@ -86,8 +98,8 @@ impl Playlist {
         if self.shuffle == on {
             return;
         }
+        let current = self.current_index();
         self.shuffle = on;
-        let current = self.pos.map(|p| self.order[p]);
         self.rebuild_order(current);
     }
 
@@ -101,7 +113,7 @@ impl Playlist {
 
     /// True if a track that ended by itself is followed by another one.
     pub fn can_advance_after_end(&self) -> bool {
-        let n = self.order.len();
+        let n = self.tracks.len();
         match self.pos {
             None => false,
             Some(p) => self.repeat != Repeat::Off || p + 1 < n,
@@ -111,7 +123,7 @@ impl Playlist {
     /// The track after the current one. `auto` is true when the last track ended by itself
     /// (repeat-one then repeats it); a manual Next never repeats the same track.
     pub fn advance(&mut self, auto: bool) -> Option<&Track> {
-        let n = self.order.len();
+        let n = self.tracks.len();
         if n == 0 {
             return None;
         }
@@ -141,7 +153,7 @@ impl Playlist {
 
     /// The track before the current one; at the start it wraps (repeat all) or restarts.
     pub fn previous(&mut self) -> Option<&Track> {
-        let n = self.order.len();
+        let n = self.tracks.len();
         if n == 0 {
             return None;
         }
@@ -159,8 +171,15 @@ impl Playlist {
 
     fn rebuild_order(&mut self, current: Option<usize>) {
         let n = self.tracks.len();
-        self.order = (0..n).collect();
-        if self.shuffle && n > 1 {
+        if !self.shuffle {
+            // Drop the allocation too: a sequential queue needs no second array.
+            self.order = Vec::new();
+            self.pos = current.filter(|&i| i < n);
+            return;
+        }
+        self.order.clear();
+        self.order.extend(0..n);
+        if n > 1 {
             for i in (1..n).rev() {
                 let j = (self.next_random() % (i as u64 + 1)) as usize;
                 self.order.swap(i, j);
@@ -196,6 +215,40 @@ mod tests {
             uri: i.to_string(), title: i.to_string(), artist: String::new(),
         }).collect(), Some("0"));
         p
+    }
+
+    #[test]
+    fn sequential_queue_needs_no_index_allocation_and_keeps_current_on_shuffle_toggle() {
+        let mut p = queue();
+        assert_eq!(p.order.capacity(), 0);
+        assert_eq!(p.select(2).unwrap().uri, "2");
+        assert_eq!(p.previous().unwrap().uri, "1");
+        p.set_shuffle(true);
+        assert_eq!(p.order.len(), 4);
+        assert_eq!(p.current().unwrap().uri, "1");
+        let next = p.advance(false).unwrap().uri.clone();
+        p.set_shuffle(false);
+        assert_eq!(p.order.capacity(), 0);
+        assert_eq!(p.current().unwrap().uri, next);
+        assert!(p.select(99).is_none());
+        assert_eq!(p.current().unwrap().uri, next);
+    }
+
+    #[test]
+    fn shuffled_refresh_and_empty_queue_keep_navigation_valid() {
+        let mut p = queue();
+        p.set_shuffle(true);
+        let track = p.select(3).unwrap().clone();
+        p.set_tracks(vec![track.clone()], Some("3"));
+        assert_eq!(p.current(), Some(&track));
+        assert!(!p.can_advance_after_end());
+        p.cycle_repeat();
+        assert_eq!(p.advance(true), Some(&track));
+        p.set_tracks(vec![], None);
+        assert!(p.current().is_none());
+        assert!(p.previous().is_none());
+        p.set_shuffle(false);
+        assert_eq!(p.order.capacity(), 0);
     }
 
     #[test]
