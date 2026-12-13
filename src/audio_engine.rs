@@ -91,6 +91,8 @@ pub type SinkFactory = Arc<dyn Fn(SoundMode) -> Box<dyn Sink> + Send + Sync>;
 /// Runs on the playback thread, after the state is visible and with no lock held. It must be
 /// quick and must not touch the audio output. A panic inside it is contained.
 pub type Observer = Arc<dyn Fn(State, Option<ErrorKind>) + Send + Sync>;
+/// Metadata belongs to a file URI, not to a playback state transition.
+pub type MetadataObserver = Arc<dyn Fn(&str, TrackTags) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -148,7 +150,7 @@ struct Shared {
     base_ms: u64,
     /// URI of this specific session; never apply metadata to a different selected track.
     track_uri: Option<String>,
-    tags: Mutex<Option<TrackTags>>,
+    metadata_observer: Option<MetadataObserver>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -181,7 +183,7 @@ impl Shared {
             mode,
             base_ms,
             track_uri: None,
-            tags: Mutex::new(None),
+            metadata_observer: None,
         }
     }
 
@@ -297,6 +299,7 @@ pub struct Engine {
     serial: Mutex<()>,
     session: Mutex<Option<Session>>,
     observer: Mutex<Option<Observer>>,
+    metadata_observer: Mutex<Option<MetadataObserver>>,
     gain: Arc<AtomicU32>,
     eq: Arc<EqControl>,
     mode: AtomicU8,
@@ -309,6 +312,7 @@ impl Engine {
             serial: Mutex::new(()),
             session: Mutex::new(None),
             observer: Mutex::new(None),
+            metadata_observer: Mutex::new(None),
             gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             eq: Arc::new(EqControl::new()),
             mode: AtomicU8::new(SoundMode::Gaming as u8),
@@ -331,6 +335,10 @@ impl Engine {
     /// Registers the observer used by tracks started after this call.
     pub fn set_observer(&self, observer: Observer) {
         *lock(&self.observer) = Some(observer);
+    }
+
+    pub fn set_metadata_observer(&self, observer: MetadataObserver) {
+        *lock(&self.metadata_observer) = Some(observer);
     }
 
     /// Volume factor for everything played from now on (1.0 = unchanged). Used for ducking.
@@ -384,6 +392,7 @@ impl Engine {
             start_ms,
         );
         shared.track_uri = uri;
+        shared.metadata_observer = lock(&self.metadata_observer).clone();
         let shared = Arc::new(shared);
         if paused { shared.set_pause(true); }
         let thread_shared = Arc::clone(&shared);
@@ -397,15 +406,6 @@ impl Engine {
             .map_err(|_| Error::new(ErrorKind::Internal))?;
         *session = Some(Session { shared, handle });
         Ok(())
-    }
-
-    /// Take tags only for the currently published session and matching URI.
-    pub fn take_track_tags(&self, uri: &str) -> Option<TrackTags> {
-        let session = lock(&self.session);
-        let shared = &session.as_ref()?.shared;
-        if shared.track_uri.as_deref() != Some(uri) { return None; }
-        let tags = lock(&shared.tags).take();
-        tags
     }
 
     /// A pause requested while the decoder is still opening must survive a reconfiguration.
@@ -510,14 +510,18 @@ fn play_track(
     start_ms: u64,
 ) -> Result<State, Error> {
     let mut dec = Decoder::open_with(file, shared.mode == SoundMode::Professional)?;
+    // Publish parsed metadata before cancellation/output setup, even if the user has
+    // already selected another URI. Unlike playback state, this is useful for the queue.
+    if let (Some(uri), Some(observer)) = (&shared.track_uri, &shared.metadata_observer) {
+        let tags = dec.track_tags();
+        if tags.title.is_some() || tags.artist.is_some() {
+            let _ = catch_unwind(AssertUnwindSafe(|| observer(uri, tags)));
+        }
+    }
     if shared.flags().0 {
         return Ok(State::Stopped);
     }
     let info = dec.info();
-    if shared.track_uri.is_some() {
-        let tags = dec.track_tags();
-        if tags.title.is_some() || tags.artist.is_some() { *lock(&shared.tags) = Some(tags); }
-    }
     shared.set_rate(info.sample_rate);
     if start_ms > 0 {
         // Restoring a saved position: a failure only means starting from where we are.
@@ -811,6 +815,29 @@ mod tests {
             assert!(Instant::now() < end, "condition not reached in time");
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn parsed_tags_survive_a_cancelled_and_silenced_session() {
+        let Some(dir) = std::env::var_os("BW_FIXTURES") else { return; };
+        let _g = lock_fd();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::clone(&received);
+        let mut shared = Shared::new(None, Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(EqControl::new()), SoundMode::Gaming, 0);
+        shared.track_uri = Some("content://old-track".into());
+        shared.metadata_observer = Some(Arc::new(move |uri, tags| {
+            lock(&events).push((uri.to_owned(), tags));
+        }));
+        shared.silence();
+        shared.set_stop();
+        let file = File::open(std::path::PathBuf::from(dir).join("stereo_id3.mp3")).unwrap();
+        assert_eq!(play_track(&shared, file, &|_| panic!("cancelled session opened output"), 0).unwrap(), State::Stopped);
+        let got = lock(&received);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "content://old-track");
+        assert_eq!(got[0].1.title.as_deref(), Some("Тестовая композиция"));
+        assert_eq!(got[0].1.artist.as_deref(), Some("DzekiWolf test"));
     }
 
     #[test]
