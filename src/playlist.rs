@@ -214,7 +214,7 @@ mod tests {
     fn queue() -> Playlist {
         let mut p = Playlist::new();
         p.set_tracks((0..4).map(|i| Track {
-            uri: i.to_string(), title: i.to_string(), ..Track::default(),
+            uri: i.to_string(), title: i.to_string(), ..Track::default()
         }).collect(), Some("0"));
         p
     }
