@@ -269,7 +269,7 @@ impl Shared {
             .frames
             .load(Ordering::Relaxed)
             .saturating_sub(self.queued.load(Ordering::Relaxed));
-        self.base_ms + played * 1000 / rate
+        self.base_ms.saturating_add(played.saturating_mul(1000) / rate)
     }
 
     /// Sleeps until playback is resumed or stopped. No polling.
@@ -557,6 +557,10 @@ fn play_track(
         sink.drain(&|| shared.flags().0);
     }
     sink.close();
+    // STOP during EOF drain is not a natural end. Never auto-advance in response.
+    if matches!(result, Ok(State::Ended)) && shared.flags().0 {
+        return Ok(State::Stopped);
+    }
     match result {
         // Played to the very end, and the file's own checksum says the audio is not what was
         // encoded: say so after the music, not instead of it.
@@ -728,6 +732,7 @@ mod tests {
     #[derive(Clone, Copy, Default)]
     struct Cfg {
         delay_ms: u64,
+        hold_drain: bool,
         fail_open: bool,
         panic_open: bool,
         fail_all_writes: bool,
@@ -784,8 +789,14 @@ mod tests {
             Ok(frames)
         }
 
-        fn drain(&mut self, _should_abort: &dyn Fn() -> bool) {
+        fn drain(&mut self, should_abort: &dyn Fn() -> bool) {
             lock(&self.rec).drained = true;
+            if self.cfg.hold_drain {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !should_abort() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
         }
 
         fn close(&mut self) {
@@ -845,6 +856,28 @@ mod tests {
         assert_eq!(got[0].0, "content://old-track");
         assert_eq!(got[0].1.title.as_deref(), Some("Тестовая композиция"));
         assert_eq!(got[0].1.artist.as_deref(), Some("DzekiWolf test"));
+    }
+
+    #[test]
+    fn stop_during_eof_drain_is_not_a_natural_end() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { hold_drain: true, ..Cfg::default() });
+        e.play(open_temp(&wav_bytes(44_100, 1, 2000))).unwrap();
+        wait_until(2, || lock(&rec).drained);
+        e.stop();
+        assert_eq!(wait_final(&e, 5), (State::Stopped, None));
+        assert_eq!(lock(&rec).closes, 1);
+        e.shutdown();
+    }
+
+    #[test]
+    fn corrupted_large_restore_position_does_not_overflow() {
+        let shared = Shared::new(None, Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(EqControl::new()), SoundMode::Gaming, u64::MAX);
+        shared.set_rate(44_100);
+        shared.add_frames(44_100);
+        assert_eq!(shared.position_ms(), u64::MAX);
     }
 
     #[test]

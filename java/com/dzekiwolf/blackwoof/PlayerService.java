@@ -71,6 +71,12 @@ public final class PlayerService extends Service {
         post(new Task() {
             @Override
             public void run(PlayerService service) {
+                // An EOF/error notification queued by the old track may arrive after
+                // the user started a new one. Do not tear down its foreground service.
+                if (Native.LOADED) {
+                    int now = Native.nativeCommand(Native.CMD_TILE_STATE);
+                    if (now == Native.TILE_PLAYING || now == Native.TILE_PAUSED) return;
+                }
                 service.finish();
             }
         });
@@ -104,7 +110,7 @@ public final class PlayerService extends Service {
             service.handler.post(new Runnable() {
                 @Override
                 public void run() {
-                    task.run(service);
+                    if (instance == service) task.run(service);
                 }
             });
         }
