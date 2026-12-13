@@ -343,6 +343,7 @@ impl Engine {
 
     /// Volume factor for everything played from now on (1.0 = unchanged). Used for ducking.
     pub fn set_gain(&self, gain: f32) {
+        let gain = if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 1.0 };
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
     }
 
@@ -573,6 +574,43 @@ fn play_track(
     }
 }
 
+/// Smooth live system ducking, with an exact unity bypass and one gain per frame.
+struct GainRamp {
+    current: f64,
+    target: f64,
+    step: f64,
+    remaining: usize,
+    frames: usize,
+}
+
+impl GainRamp {
+    fn new(gain: f32, rate: u32) -> Self {
+        let gain = f64::from(gain);
+        Self { current: gain, target: gain, step: 0.0, remaining: 0,
+            frames: (rate as usize / 100).max(1) }
+    }
+
+    fn process(&mut self, samples: &mut [f64], channels: usize, target: f32) {
+        let target = f64::from(target);
+        if target != self.target {
+            self.target = target;
+            self.remaining = self.frames;
+            self.step = (target - self.current) / self.frames as f64;
+        }
+        let frames = (samples.len() / channels).min(self.remaining);
+        let (ramp, steady) = samples.split_at_mut(frames * channels);
+        for frame in ramp.chunks_exact_mut(channels) {
+            self.current += self.step;
+            self.remaining -= 1;
+            if self.remaining == 0 { self.current = self.target; }
+            for sample in frame { *sample *= self.current; }
+        }
+        if self.current != 1.0 {
+            for sample in steady { *sample *= self.current; }
+        }
+    }
+}
+
 fn pump(
     shared: &Shared,
     dec: &mut Decoder,
@@ -586,6 +624,7 @@ fn pump(
     if shared.flags().1 {
         if gate(shared, sink, info, pb)? == Flow::Stop { return Ok(State::Stopped); }
     }
+    let mut volume = GainRamp::new(f32::from_bits(shared.gain.load(Ordering::Relaxed)), info.sample_rate);
     shared.set_state(State::Playing);
     loop {
         if shared.mode == SoundMode::Gaming {
@@ -598,11 +637,7 @@ fn pump(
         let read = dec.read(buf, CHUNK_FRAMES);
         eq.process(buf);
         let gain = f32::from_bits(shared.gain.load(Ordering::Relaxed));
-        if gain < 0.999 {
-            for sample in buf.iter_mut() {
-                *sample *= f64::from(gain);
-            }
-        }
+        volume.process(buf, info.channels as usize, gain);
         // Play what was decoded even if the read then ended or failed.
         if !buf.is_empty() && write_all(shared, sink, buf, info, pb)? == Flow::Stop {
             return Ok(State::Stopped);
@@ -1328,6 +1363,25 @@ mod tests {
         assert_eq!(wait_final(&e, 20).0, State::Ended);
         e.shutdown();
         assert_eq!(*lock(&modes), vec![SoundMode::Gaming, SoundMode::Professional]);
+    }
+
+    #[test]
+    fn ducking_ramps_across_chunks_and_restores_exact_unity() {
+        let mut gain = GainRamp::new(1.0, 48_000);
+        let mut first = vec![0.5; 2 * 100];
+        gain.process(&mut first, 2, 0.5);
+        assert!(first[0] < 0.5 && first[0] > 0.49);
+        assert!(first.chunks_exact(2).all(|f| f[0] == f[1]));
+        let mut rest = vec![0.5; 2 * 400];
+        gain.process(&mut rest, 2, 0.5);
+        assert_eq!(&rest[760..], &[0.25; 40]);
+        let mut up = vec![0.5; 2 * 500];
+        gain.process(&mut up, 2, 1.0);
+        assert_eq!(&up[960..], &[0.5; 40]);
+        let original = vec![0.123456789012345; 32];
+        let mut bypass = original.clone();
+        gain.process(&mut bypass, 2, 1.0);
+        assert_eq!(bypass, original);
     }
 
     #[test]
