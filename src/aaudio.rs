@@ -24,7 +24,8 @@ use std::os::raw::{c_char, c_int};
 use crate::audio_engine::{f64_to_i16, Sink};
 use crate::decoder::StreamInfo;
 use crate::error::{Error, ErrorKind};
-use crate::ultra::{Device, Feeder, Granted, OutFormat, Request};
+use crate::ultra::{Device, EdgeSignal, Feeder, Granted, OutFormat, Request};
+use std::time::{Duration, Instant};
 
 #[repr(C)]
 struct AAudioStreamBuilder {
@@ -471,6 +472,7 @@ pub struct AAudioDevice {
     flags_raw: *const Flags,
     started: bool,
     buffer_frames: u64,
+    edges: Option<Arc<EdgeSignal>>,
 }
 
 impl AAudioDevice {
@@ -482,6 +484,7 @@ impl AAudioDevice {
             flags_raw: ptr::null(),
             started: false,
             buffer_frames: 0,
+            edges: None,
         }
     }
 
@@ -584,6 +587,7 @@ impl Device for AAudioDevice {
 
             // The stream is open but not started, so no callback can be running yet.
             (*self.feeder).configure(format, request.channels);
+            self.edges = Some((*self.feeder).enable_edges(rate as u32));
             let capacity = AAudioStream_getBufferCapacityInFrames(stream);
             if capacity > 0 {
                 AAudioStream_setBufferSizeInFrames(stream, capacity);
@@ -605,6 +609,7 @@ impl Device for AAudioDevice {
         }
         self.stream = ptr::null_mut();
         self.started = false;
+        self.edges = None;
     }
 
     fn start(&mut self) -> bool {
@@ -625,6 +630,37 @@ impl Device for AAudioDevice {
         }
         // SAFETY: `stream` is live and owned here.
         unsafe { self.pause_and_wait() }
+    }
+
+    fn smooth_stop(&mut self) {
+        if self.stream.is_null() || !self.started || self.failed() { return; }
+        let Some(edges) = self.edges.as_ref() else { return; };
+        edges.request_stop();
+        // The callback never waits. The owner thread waits only on interrupted tracks,
+        // not on EOF, with bounded fallback for a disconnected/stalled Bluetooth route.
+        let deadline = Instant::now() + Duration::from_millis(80);
+        while !edges.silent() && !self.failed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !edges.silent() || self.failed() { return; }
+        unsafe {
+            // Unlike pause, stop lets already submitted PCM play out (AAudio API 26).
+            if AAudioStream_requestStop(self.stream) != OK { return; }
+            self.started = false;
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while AAudioStream_getState(self.stream) == STATE_STOPPING {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || self.failed() { break; }
+                let mut next = STATE_STOPPING;
+                let _ = AAudioStream_waitForStateChange(
+                    self.stream, STATE_STOPPING, &mut next,
+                    left.as_nanos().min(20_000_000) as i64);
+                if next == STATE_STOPPING {
+                    // Some drivers return immediately without a transition.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
     }
 
     fn buffered_frames(&self) -> u64 {

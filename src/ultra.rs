@@ -25,6 +25,7 @@
 
 use std::os::raw::c_void;
 use std::slice;
+use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,7 @@ pub const FILL_MS: usize = 500;
 /// Reserve real PCM before starting/resuming a callback stream. Music playback does not
 /// need game-like startup latency; the existing 500 ms steady-state limit is unchanged.
 const PRIME_MS: usize = 200;
+const EDGE_MS: usize = 5;
 /// The ring can hold the fill target at the highest supported rate plus one write.
 const RING_FRAMES: usize = MAX_RATE as usize * FILL_MS / 1000 + 32_768;
 /// The callback converts in pieces of at most this many frames (its scratch buffer).
@@ -126,6 +128,44 @@ pub struct Feeder {
     format: OutFormat,
     channels: usize,
     scratch: Vec<f64>,
+    edge: Option<Edge>,
+}
+
+/// One-way stop signal shared by the playback worker and real-time callback.
+/// 0 = playing, 1 = fade requested, 2 = a subsequent callback has seen silence.
+pub struct EdgeSignal(AtomicU8);
+
+impl EdgeSignal {
+    pub fn request_stop(&self) { self.0.store(1, Ordering::Release); }
+    pub fn silent(&self) -> bool { self.0.load(Ordering::Acquire) == 2 }
+}
+
+struct Edge {
+    signal: Arc<EdgeSignal>,
+    frames: usize,
+    position: usize,
+}
+
+impl Edge {
+    fn apply(&mut self, samples: &mut [f64], channels: usize) {
+        let stopping = self.signal.0.load(Ordering::Acquire) != 0;
+        // Steady playback is untouched: no multiply, rounding or extra DSP.
+        if !stopping && self.position == self.frames { return; }
+        for frame in samples.chunks_exact_mut(channels) {
+            if stopping {
+                self.position = self.position.saturating_sub(1);
+            }
+            let gain = self.position as f64 / self.frames as f64;
+            if self.position == 0 {
+                frame.fill(0.0);
+            } else if self.position != self.frames {
+                for sample in frame { *sample *= gain; }
+            }
+            if !stopping {
+                self.position = (self.position + 1).min(self.frames);
+            }
+        }
+    }
 }
 
 /// A ring for `capacity_frames` frames of `channels` samples.
@@ -134,7 +174,7 @@ pub fn ring(capacity_frames: usize, channels: usize) -> (Pipe, Feeder) {
     let (producer, consumer) = RingBuffer::new(capacity);
     (
         Pipe { producer, capacity, channels },
-        Feeder { consumer, format: OutFormat::F32, channels: 0, scratch: Vec::new() },
+        Feeder { consumer, format: OutFormat::F32, channels: 0, scratch: Vec::new(), edge: None },
     )
 }
 
@@ -164,6 +204,14 @@ impl Feeder {
         self.channels = channels;
         self.scratch.clear();
         self.scratch.resize(SCRATCH_FRAMES * channels, 0.0);
+        self.edge = None;
+    }
+
+    /// Opt-in for the physical Android output: smooth only stream edges, not the music.
+    pub fn enable_edges(&mut self, rate: u32) -> Arc<EdgeSignal> {
+        let signal = Arc::new(EdgeSignal(AtomicU8::new(0)));
+        self.edge = Some(Edge { signal: Arc::clone(&signal), frames: (rate as usize * EDGE_MS / 1000).max(1), position: 0 });
+        signal
     }
 
     /// Moves up to `n` samples from the ring to `scratch[..n]`; the rest is silence. The ring
@@ -172,10 +220,17 @@ impl Feeder {
     fn pull(&mut self, n: usize) {
         let got = self.consumer.pop_partial_slice(&mut self.scratch[..n]).0.len();
         self.scratch[got..n].fill(0.0);
+        if let Some(edge) = &mut self.edge { edge.apply(&mut self.scratch[..n], self.channels); }
     }
 
     /// Calls `emit(offset, samples)` for consecutive pieces covering `total` samples.
     fn pieces(&mut self, total: usize, mut emit: impl FnMut(usize, &[f64])) {
+        // A later callback proves the previous fade buffer has returned to AAudio.
+        if let Some(edge) = &self.edge {
+            if edge.position == 0 && edge.signal.0.load(Ordering::Acquire) == 1 {
+                edge.signal.0.store(2, Ordering::Release);
+            }
+        }
         let mut done = 0;
         while done < total {
             let n = (total - done).min(self.scratch.len());
@@ -264,6 +319,7 @@ pub struct Granted {
 
 /// True only when source values can reach AAudio unchanged at the callback input.
 /// This does not promise that downstream Android/DAC hardware adds no processing.
+/// Physical stream-edge ramps, EQ and ducking are excluded from this transport capability.
 /// The Professional decoder and processing chain use f64, so all signed 32-bit PCM fits.
 pub fn transport_is_bit_perfect(input: StreamInfo, output: Granted) -> bool {
     let Some(source_bits) = input.bits_per_sample else {
@@ -288,6 +344,8 @@ pub trait Device {
     fn discard(&mut self);
     fn start(&mut self) -> bool;
     fn pause(&mut self) -> bool;
+    /// Optional bounded fade before discarding a playing stream (not a normal EOF).
+    fn smooth_stop(&mut self) {}
     /// Frames the stream itself holds beyond the ring (its own buffer).
     fn buffered_frames(&self) -> u64;
     /// True once the system has reported the stream as broken (device unplugged).
@@ -470,6 +528,7 @@ struct Open {
     /// The engine asked to play; wait until real PCM is queued before starting AAudio.
     start_requested: bool,
     running: bool,
+    drained: bool,
 }
 
 impl Open {
@@ -570,6 +629,7 @@ impl<D: Device> Sink for UltraSink<D> {
             pending_at: 0,
             start_requested: false,
             running: false,
+            drained: false,
         });
         Ok(())
     }
@@ -700,9 +760,13 @@ impl<D: Device> Sink for UltraSink<D> {
             thread::sleep(Duration::from_millis(5));
             slept += 5;
         }
+        o.drained = !should_abort() && !self.dev.failed() && o.pipe.level() == 0 && o.pending_left() == 0;
     }
 
     fn close(&mut self) {
+        if self.open.as_ref().is_some_and(|o| o.running && !o.drained) && !self.dev.failed() {
+            self.dev.smooth_stop();
+        }
         self.dev.close();
         self.open = None;
     }
@@ -801,6 +865,52 @@ mod tests {
         assert_eq!(&out[6..], &[0.0; 4]);
         // an odd number of samples is never pushed: whole frames only
         assert_eq!(pipe.push(&[0.5, 0.5, 0.5], 200), 2);
+    }
+
+    #[test]
+    fn stream_edges_ramp_both_channels_and_leave_steady_pcm_exact() {
+        let (mut pipe, mut feeder) = ring(64, 2);
+        feeder.configure(OutFormat::I32, 2);
+        let signal = feeder.enable_edges(1_000); // five frames, simple deterministic fixture
+        let data: Vec<f64> = (0..64).flat_map(|_| [0.5, -0.25]).collect();
+        assert_eq!(pipe.push(&data, data.len()), data.len());
+        let mut out = [0i32; 16];
+        feeder.fill_i32(&mut out[..4]);
+        feeder.fill_i32(&mut out[4..]);
+        let expected = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0, 1.0];
+        for (frame, gain) in out.chunks_exact(2).zip(expected) {
+            assert_eq!(frame[0], (0.5f64 * gain * 2_147_483_648.0).round() as i32);
+            assert_eq!(frame[1], (-0.25f64 * gain * 2_147_483_648.0).round() as i32);
+        }
+        signal.request_stop();
+        feeder.fill_i32(&mut out[..4]);
+        feeder.fill_i32(&mut out[4..]);
+        assert!(!signal.silent());
+        for (frame, gain) in out.chunks_exact(2).zip([0.8, 0.6, 0.4, 0.2, 0.0, 0.0, 0.0, 0.0]) {
+            assert_eq!(frame[0], (0.5f64 * gain * 2_147_483_648.0).round() as i32);
+            assert_eq!(frame[1], (-0.25f64 * gain * 2_147_483_648.0).round() as i32);
+        }
+        feeder.fill_i32(&mut out);
+        assert!(signal.silent());
+        assert_eq!(out, [0; 16]);
+    }
+
+    #[test]
+    fn interrupt_during_startup_ramp_never_jumps_to_full_gain() {
+        let (mut pipe, mut feeder) = ring(16, 1);
+        feeder.configure(OutFormat::F32, 1);
+        let signal = feeder.enable_edges(1_000);
+        pipe.push(&[0.5; 16], 16);
+        let mut start = [0.0; 3];
+        feeder.fill_f32(&mut start);
+        signal.request_stop();
+        let mut end = [1.0; 5];
+        feeder.fill_f32(&mut end);
+        assert_eq!(start, [0.0, 0.1, 0.2]);
+        assert_eq!(end, [0.2, 0.1, 0.0, 0.0, 0.0]);
+        feeder.fill_f32(&mut end);
+        assert!(signal.silent());
+        assert_eq!(end, [0.0; 5]);
     }
 
     #[test]
