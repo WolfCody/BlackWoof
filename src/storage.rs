@@ -11,6 +11,7 @@ use std::path::Path;
 const FILE_NAME: &str = "last_playback.txt";
 const TMP_NAME: &str = "last_playback.tmp";
 const MAGIC: &str = "BLACKWOOF1";
+const LAST_MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Last {
@@ -43,7 +44,10 @@ pub fn save(dir: &Path, last: &Last) -> std::io::Result<()> {
 }
 
 pub fn load(dir: &Path) -> Option<Last> {
-    let text = fs::read_to_string(dir.join(FILE_NAME)).ok()?;
+    let mut text = String::new();
+    File::open(dir.join(FILE_NAME)).ok()?.take(LAST_MAX_BYTES + 1)
+        .read_to_string(&mut text).ok()?;
+    if text.len() as u64 > LAST_MAX_BYTES { return None; }
     let mut lines = text.lines();
     if lines.next()? != MAGIC {
         return None;
@@ -176,6 +180,8 @@ mod tests {
         assert_eq!(load(&dir), Some(last));
         assert!(!dir.join(TMP_NAME).exists());
         fs::write(dir.join(FILE_NAME), "BLACKWOOF1\nuri\ninvalid\n").unwrap();
+        assert_eq!(load(&dir), None);
+        fs::write(dir.join(FILE_NAME), format!("BLACKWOOF1\nuri\n0\n{}\nartist\n", "x".repeat(LAST_MAX_BYTES as usize))).unwrap();
         assert_eq!(load(&dir), None);
     }
 }

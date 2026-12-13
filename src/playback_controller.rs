@@ -118,6 +118,8 @@ pub struct Controller {
     engine: Engine,
     platform: Arc<dyn Platform>,
     core: Arc<Mutex<Core>>,
+    // Serialize selection + replacement, not the audio worker or its observers.
+    commands: Mutex<()>,
 }
 
 impl Controller {
@@ -153,7 +155,7 @@ impl Controller {
             };
             if changed { metadata_platform.ui_changed(); }
         }));
-        Controller { engine, platform, core }
+        Controller { engine, platform, core, commands: Mutex::new(()) }
     }
 
     pub fn engine(&self) -> &Engine {
@@ -191,6 +193,7 @@ impl Controller {
 
     /// A button or list row was pressed. Returns effects for Java.
     pub fn click(&self, id: i32) -> i32 {
+        let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
         if id == ID_STREAMER { return self.toggle_streamer(); }
         let mut out = Outcome::default();
         {
@@ -314,6 +317,7 @@ impl Controller {
 
     /// Android asked BLACK WOOF to open an audio file (ACTION_VIEW).
     pub fn open_external(&self, uri: &str) -> i32 {
+        let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
         let title = self.platform.display_name(uri).map(|n| strip_extension(&n)).unwrap_or_default();
         let track = Track { uri: uri.to_string(), title, ..Track::default() };
         {
@@ -337,6 +341,7 @@ impl Controller {
                 _ => TILE_NO_TRACK,
             };
         }
+        let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Outcome::default();
         {
             let mut core = self.core();
@@ -381,11 +386,13 @@ impl Controller {
             }
             FOCUS_LOSS => {
                 core.auto_paused = false;
+                self.engine.set_gain(1.0);
                 self.engine.pause();
                 self.platform.abandon_focus();
             }
             FOCUS_LOSS_TRANSIENT => {
-                if self.engine.state().0 == State::Playing {
+                if matches!(self.engine.state().0, State::Playing | State::Opening)
+                    && !self.engine.pause_requested() {
                     core.auto_paused = true;
                     self.engine.pause();
                 }
@@ -393,6 +400,7 @@ impl Controller {
             FOCUS_CAN_DUCK => self.engine.set_gain(DUCK_GAIN),
             FOCUS_DENIED => {
                 core.auto_paused = false;
+                self.engine.set_gain(1.0);
                 self.engine.pause();
             }
             _ => {}
@@ -408,6 +416,11 @@ impl Controller {
         let mut followup = None;
         {
             let mut core = self.core();
+            // The selected URI can change before the old worker is silenced/joined.
+            // Never save the old worker's position or advance the new queue entry.
+            if !core.current.as_ref().is_some_and(|t| self.engine.session_matches(&t.uri, state)) {
+                return None;
+            }
             match state {
                 State::Playing => {
                     if core.metadata_dirty_uri.as_deref().is_some_and(|uri|
@@ -457,8 +470,14 @@ impl Controller {
 
     /// Plays the next track after one ended by itself (runs on its own short-lived thread).
     pub fn advance(&self) {
+        let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
         let next = {
             let mut core = self.core();
+            // A manual command may have replaced the ended track before this thread ran.
+            if !core.current.as_ref().is_some_and(|t| self.engine.session_matches(&t.uri, State::Ended))
+                || core.current.as_ref().map(|t| &t.uri) != core.playlist.current().map(|t| &t.uri) {
+                return;
+            }
             let next = core.playlist.advance(true).cloned();
             if let Some(track) = &next {
                 core.current = Some(track.clone());
@@ -500,6 +519,7 @@ impl Controller {
     }
 
     pub fn shutdown(&self) {
+        let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
         self.core().library_note = Note::None;
         self.engine.shutdown();
     }
@@ -600,7 +620,7 @@ impl Controller {
             if state.is_active() {
                 let at = self.position(&core);
                 core.restore_ms = at;
-                core.current.clone().map(|track| (track, at, state == State::Paused || core.auto_paused))
+                core.current.clone().map(|track| (track, at, state == State::Paused || self.engine.pause_requested() || core.auto_paused))
             } else { None }
         };
         let mut effects = 0;
@@ -671,6 +691,7 @@ impl Controller {
 
     /// Commit a single seek on release. Unknown duration and stale track gestures are ignored.
     pub fn seek(&self, uri: &str, fraction: i32) -> i32 {
+        let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
         let (track, at, paused) = {
             let mut core = self.core();
             if core.screen != Screen::Player || !(0..=1000).contains(&fraction) { return 0; }
@@ -685,7 +706,7 @@ impl Controller {
                 self.platform.ui_changed();
                 return 0;
             }
-            (track, at, state == State::Paused)
+            (track, at, state == State::Paused || self.engine.pause_requested())
         };
         let effects = self.start_with_pause(track, at, paused);
         self.platform.ui_changed();
@@ -834,29 +855,30 @@ impl Controller {
     fn start_with_pause(&self, mut track: Track, start_ms: u64, paused: bool) -> i32 {
         if track.duration_ms == 0 { track.duration_ms = self.platform.duration_ms(&track.uri); }
         let Some(fd) = self.platform.open_fd(&track.uri) else {
-            self.set_note(Note::Unavailable);
-            return 0;
+            return self.failed_start(&track, start_ms, Note::Unavailable);
         };
         let file = match take_fd(fd) {
             Ok(file) => file,
             Err(_) => {
-                self.set_note(Note::Unavailable);
-                return 0;
+                return self.failed_start(&track, start_ms, Note::Unavailable);
             }
         };
-        if let Err(e) = self.engine.play_at_with_uri(file, start_ms, paused, Some(track.uri.clone())) {
-            self.set_note(Note::Error(e.kind));
-            return 0;
-        }
+        // Clear the previous state before the new worker can report a result.
         {
             let mut core = self.core();
             core.note = Note::None;
+            core.auto_paused = false;
+        }
+        if let Err(e) = self.engine.play_at_with_uri(file, start_ms, paused, Some(track.uri.clone())) {
+            return self.failed_start(&track, start_ms, Note::Error(e.kind));
+        }
+        {
+            let mut core = self.core();
             if let Some(current) = core.current.as_mut() {
                 if current.uri == track.uri { current.duration_ms = track.duration_ms; }
             }
             if core.current.as_ref().is_some_and(|t| t.uri == track.uri) {
-                core.restore_ms = 0;
-                core.auto_paused = false;
+                core.restore_ms = start_ms;
                 self.save(&core, start_ms);
                 core.metadata_dirty_uri = None;
             }
@@ -883,8 +905,21 @@ impl Controller {
         changed || row_changed
     }
 
-    fn set_note(&self, note: Note) {
-        self.core().note = note;
+    fn failed_start(&self, track: &Track, at: u64, note: Note) -> i32 {
+        // The UI has selected the replacement. Do not keep playing an unrelated file.
+        self.engine.close_for_reconfigure();
+        {
+            let mut core = self.core();
+            core.note = note;
+            core.auto_paused = false;
+            if core.current.as_ref().is_some_and(|t| t.uri == track.uri) {
+                core.restore_ms = at;
+                self.save(&core, at);
+            }
+        }
+        self.platform.stop_service();
+        self.platform.abandon_focus();
+        0
     }
 
     fn push_session(&self, core: &Core, state: State) {
@@ -1348,6 +1383,59 @@ mod tests {
         }
         assert_eq!(platform.queries.load(Ordering::SeqCst), 1);
         assert!(c.screen().contains("K|player"));
+        c.shutdown();
+    }
+
+    #[test]
+    fn missing_replacement_does_not_leave_old_audio_running() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        c.open_external("content://old");
+        wait_for(&c, State::Playing);
+        p.refuse_open.store(true, Ordering::SeqCst);
+        assert_eq!(c.open_external("content://missing"), 0);
+        assert_eq!(c.engine.state().0, State::Idle);
+        assert_eq!(c.core().current.as_ref().unwrap().uri, "content://missing");
+        assert!(c.core().note == Note::Unavailable);
+        c.shutdown();
+    }
+
+    #[test]
+    fn stale_end_event_and_advance_cannot_skip_the_current_track() {
+        let _g = lock_fd();
+        let (c, _) = controller(1_500_000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        c.click(ID_ITEM_BASE);
+        wait_for(&c, State::Playing);
+        let uri = c.core().current.as_ref().unwrap().uri.clone();
+        assert!(c.on_engine_event(State::Ended, None).is_none());
+        c.advance();
+        assert_eq!(c.core().current.as_ref().unwrap().uri, uri);
+        assert_eq!(c.engine.state().0, State::Playing);
+        c.shutdown();
+    }
+
+    #[test]
+    fn transient_focus_loss_during_opening_pauses_before_pcm() {
+        let _g = lock_fd();
+        let (mut c, _) = controller(100_000);
+        let gate = Arc::new(Mutex::new(()));
+        let worker_gate = Arc::clone(&gate);
+        let hold = gate.lock().unwrap();
+        c.engine = Engine::new(Arc::new(move |_| -> Box<dyn Sink> {
+            let _guard = worker_gate.lock().unwrap();
+            Box::new(SlowSink { channels: 1 })
+        }));
+        c.open_external("content://test/opening");
+        assert_eq!(c.engine.state().0, State::Opening);
+        c.on_focus(FOCUS_LOSS_TRANSIENT);
+        assert!(c.engine.pause_requested());
+        assert!(c.core().auto_paused);
+        drop(hold);
+        wait_for(&c, State::Paused);
+        c.on_focus(FOCUS_GAIN);
+        wait_for(&c, State::Playing);
         c.shutdown();
     }
 
