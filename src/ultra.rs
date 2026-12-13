@@ -804,6 +804,31 @@ mod tests {
     }
 
     #[test]
+    fn shared_float_callback_preserves_quiet_signed_pcm_and_digital_silence() {
+        // 24-bit PCM includes very quiet signed samples and exact zero. Unlike the
+        // threaded fake device, this test observes EVERY output sample, including zeros.
+        let pattern = [0i32, 0, 1, -1, -3, 7, 0, 0, 8_388_607, -8_388_608];
+        let frames = SCRATCH_FRAMES + 31;
+        let data: Vec<f64> = (0..frames * 2)
+            .map(|i| f64::from(pattern[i % pattern.len()]) / 8_388_608.0)
+            .collect();
+        let (mut pipe, mut feeder) = ring(frames, 2);
+        feeder.configure(OutFormat::F32, 2);
+        assert_eq!(pipe.push(&data, data.len()), data.len());
+        let mut out = vec![f32::NAN; data.len()];
+        // Vary the callback sizes, including a request larger than scratch.
+        feeder.fill_f32(&mut out[..20]);
+        feeder.fill_f32(&mut out[20..]);
+        for (actual, expected) in out.iter().zip(&data) {
+            assert_eq!(f64::from(*actual), *expected);
+        }
+        assert_eq!(pipe.level(), 0);
+        let mut silence = [f32::NAN; 16];
+        feeder.fill_f32(&mut silence);
+        assert_eq!(silence, [0.0; 16]);
+    }
+
+    #[test]
     fn the_callback_serves_requests_bigger_than_its_scratch() {
         let frames = SCRATCH_FRAMES * 3 + 17;
         let (mut pipe, mut feeder) = ring(frames, 2);
@@ -1344,6 +1369,43 @@ mod tests {
         fragmented.flush(&mut actual).unwrap();
         assert_eq!(actual.len(), (12_345u64 * 44_100).div_ceil(96_000) as usize * 2);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn low_frequency_tones_remain_clean_when_converted_to_48khz() {
+        // Typical source-to-mixer rate conversions, not a model of a Bluetooth codec.
+        for rin in [44_100u32, 96_000] {
+            for hz in [20.0, 40.0, 80.0] {
+                let input = sine(hz, f64::from(rin), rin as usize, 2);
+                let mut r = Resample::new(rin, 48_000, 2).unwrap();
+                let mut out = Vec::new();
+                for piece in input.chunks(2 * 317) {
+                    r.process(piece, &mut out).unwrap();
+                }
+                r.flush(&mut out).unwrap();
+                assert_eq!(out.len(), 96_000);
+                assert!(out.iter().all(|s| s.is_finite()));
+                let (amp, residual) = fit_sine(&out, 2, hz, 48_000.0, 2_000);
+                assert!((amp - 0.5).abs() < 0.0005, "{rin} Hz / {hz} Hz: amplitude {amp}");
+                assert!(residual < -100.0, "{rin} Hz / {hz} Hz: residual {residual} dB");
+                assert!(out.chunks_exact(2).all(|frame| frame[0] == frame[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn resampling_digital_silence_never_creates_a_signal() {
+        for rin in [44_100u32, 96_000] {
+            let mut r = Resample::new(rin, 48_000, 2).unwrap();
+            let mut out = Vec::new();
+            let input = vec![0.0; 12_345 * 2];
+            for piece in input.chunks(2 * 317) {
+                r.process(piece, &mut out).unwrap();
+            }
+            r.flush(&mut out).unwrap();
+            assert_eq!(out.len(), (12_345u64 * 48_000).div_ceil(u64::from(rin)) as usize * 2);
+            assert!(out.iter().all(|s| *s == 0.0));
+        }
     }
 
     #[test]
