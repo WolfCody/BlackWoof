@@ -38,6 +38,7 @@ public final class MainActivity extends Activity {
 
     /** Called from Rust (through JNI) when what the screen shows has changed. */
     static void onUiChanged() {
+        PlaybackTile.playbackChanged();
         final MainActivity activity = current;
         if (activity != null) {
             activity.runOnUiThread(new Runnable() {

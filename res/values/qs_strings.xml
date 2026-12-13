@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="qs_play">Play last track</string>
+    <string name="qs_pause">Pause</string>
+    <string name="qs_no_track">Choose a track in BLACK WOOF</string>
+    <string name="qs_cannot_play">Cannot start playback</string>
+</resources>

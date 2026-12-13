@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # BLACK WOOF Stage 2 build, no Gradle:
-#   cargo -> javac -> d8 -> aapt2 -> zip -> zipalign (16 KB) -> apksigner
+#   cargo -> aapt2 (resources + R.java) -> javac -> d8 -> zip -> zipalign -> apksigner
 #
 # Needs: ANDROID_HOME, ANDROID_NDK_HOME, Rust with the aarch64-linux-android target, JDK 17+.
 # Optional:
@@ -72,7 +72,7 @@ build_dex() {
   rm -rf "$dir"
   mkdir -p "$dir/classes" "$dir/dex"
   local sources classes
-  sources="$(find "$ROOT/java" -name '*.java' | LC_ALL=C sort)"
+  sources="$(find "$ROOT/java" "$OUT/generated" -name '*.java' | LC_ALL=C sort)"
   # shellcheck disable=SC2086
   javac -source 8 -target 8 -Xlint:-options -encoding UTF-8 \
         -bootclasspath "$ANDROID_JAR" -d "$dir/classes" $sources
@@ -98,6 +98,16 @@ echo "== native ($TARGET, release)"
 build_native
 SO="$ROOT/target/$TARGET/release/$LIB"
 cp "$SO" "$OUT/$LIB"
+
+echo "== resources -> R.java"
+# Resources and generated Java IDs are built once, before either DEX build.
+# "-0 arsc": resources.arsc stays uncompressed (required for apps targeting Android 11+).
+"$BT/aapt2" compile --dir "$ROOT/res" -o "$OUT/res.zip"
+mkdir -p "$OUT/generated"
+"$BT/aapt2" link -o "$OUT/base.apk" --java "$OUT/generated" \
+  --manifest "$ROOT/android/AndroidManifest.xml" -I "$ANDROID_JAR" -R "$OUT/res.zip" -0 arsc \
+  --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" \
+  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 
 echo "== java -> dex"
 build_dex "$OUT/java1"
@@ -125,13 +135,6 @@ cp "$OUT/java1/dex/classes.dex" "$STAGE/classes.dex"
 cp "$OUT/$LIB" "$STAGE/lib/arm64-v8a/$LIB"
 find "$STAGE" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
-# Launcher icon resources (res/): compiled, then linked next to the manifest.
-# "-0 arsc": resources.arsc stays uncompressed (required for apps targeting Android 11+).
-"$BT/aapt2" compile --dir "$ROOT/res" -o "$OUT/res.zip"
-"$BT/aapt2" link -o "$OUT/base.apk" \
-  --manifest "$ROOT/android/AndroidManifest.xml" -I "$ANDROID_JAR" -R "$OUT/res.zip" -0 arsc \
-  --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" \
-  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 
 cp "$OUT/base.apk" "$OUT/unaligned.apk"
 ( cd "$STAGE" \

@@ -32,6 +32,12 @@ pub const CMD_TOGGLE: i32 = 3;
 pub const CMD_NEXT: i32 = 4;
 pub const CMD_PREVIOUS: i32 = 5;
 pub const CMD_STOP: i32 = 6;
+/// Read-only query for Quick Settings. The result is a TILE_* value, not an effect mask.
+pub const CMD_TILE_STATE: i32 = 7;
+const TILE_NO_TRACK: i32 = 0;
+const TILE_READY: i32 = 1;
+const TILE_PLAYING: i32 = 2;
+const TILE_PAUSED: i32 = 3;
 
 /// Audio focus changes: the Android values, plus "the request was refused".
 pub const FOCUS_GAIN: i32 = 1;
@@ -234,6 +240,15 @@ impl Controller {
 
     /// A command from the notification, the lock screen or a headset button.
     pub fn command(&self, cmd: i32) -> i32 {
+        if cmd == CMD_TILE_STATE {
+            let core = self.core();
+            return match self.engine.state().0 {
+                State::Playing | State::Opening => TILE_PLAYING,
+                State::Paused => TILE_PAUSED,
+                _ if core.current.is_some() => TILE_READY,
+                _ => TILE_NO_TRACK,
+            };
+        }
         let mut out = Outcome::default();
         {
             let mut core = self.core();
@@ -243,7 +258,10 @@ impl Controller {
                         out = self.toggle(&mut core);
                     }
                 }
-                CMD_PAUSE => self.engine.pause(),
+                CMD_PAUSE => {
+                    core.auto_paused = false;
+                    self.engine.pause();
+                }
                 CMD_TOGGLE => out = self.toggle(&mut core),
                 CMD_NEXT => out.start = Self::step(&mut core, true),
                 CMD_PREVIOUS => out.start = Self::step(&mut core, false),
@@ -322,6 +340,7 @@ impl Controller {
                 }
                 State::Stopped => {
                     let pos = self.position(&core);
+                    core.restore_ms = pos;
                     self.save(&core, pos);
                     self.platform.stop_service();
                     self.platform.abandon_focus();
@@ -457,6 +476,7 @@ impl Controller {
     fn toggle(&self, core: &mut Core) -> Outcome {
         match self.engine.state().0 {
             State::Playing | State::Opening => {
+                core.auto_paused = false;
                 self.engine.pause();
                 Outcome::default()
             }
@@ -735,6 +755,40 @@ mod tests {
         assert!(c.item(0).starts_with("  "));
         c.click(ID_ITEM_BASE);
         assert_eq!(c.engine().mode(), SoundMode::Gaming);
+        c.shutdown();
+    }
+
+    #[test]
+    fn quick_settings_state_does_not_start_or_scan_and_play_resumes_saved_track() {
+        let _g = lock_fd();
+        let (c, platform) = controller(1_500_000);
+        assert_eq!(c.command(CMD_TILE_STATE), TILE_NO_TRACK);
+        assert_eq!(c.command(CMD_PLAY), 0);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), 0);
+        let dir = std::env::temp_dir().join(format!("bw-tile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        storage::save(&dir, &Last {
+            uri: "content://media/external/audio/media/1".into(),
+            title: "One".into(), artist: "A".into(), position_ms: 250,
+        }).unwrap();
+        c.init(dir.to_str().unwrap());
+        assert_eq!(c.command(CMD_TILE_STATE), TILE_READY);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(c.command(CMD_PLAY), EFFECT_START_SERVICE);
+        wait_for(&c, State::Playing);
+        assert_eq!(c.command(CMD_TILE_STATE), TILE_PLAYING);
+        assert!(c.engine().position_ms() >= 250);
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        assert_eq!(c.command(CMD_TILE_STATE), TILE_PAUSED);
+        c.command(CMD_PLAY);
+        wait_for(&c, State::Playing);
+        assert_eq!(platform.opens.load(Ordering::SeqCst), 1);
         c.shutdown();
     }
 
