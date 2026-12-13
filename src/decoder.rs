@@ -629,7 +629,7 @@ mod tests {
         }
     }
 
-    /// Runs only when `BW_FIXTURES` points at a directory with real MP3/FLAC/OGG/WAV files
+    /// Runs only when `BW_FIXTURES` points at a directory with real MP3/FLAC/OGG/WAV/AAC files
     /// (CI generates them with ffmpeg; ffmpeg is not part of the app).
     #[test]
     fn real_fixtures_when_available() {
@@ -665,6 +665,8 @@ mod tests {
             assert_eq!(dec.info().channels, channels, "{name}: channels");
             let (samples, err) = drain(&mut dec);
             assert!(err.is_none(), "{name}: decode error {err:?}");
+            assert!(samples.iter().all(|s| s.is_finite()), "{name}: non-finite PCM");
+            assert!(samples.iter().any(|s| s.abs() > 0.001), "{name}: silent decode");
             let frames = samples.len() / channels as usize;
             let want = rate as usize * 3;
             let slack = rate as usize / 5;

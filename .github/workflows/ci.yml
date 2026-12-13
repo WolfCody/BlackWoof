@@ -82,6 +82,8 @@ jobs:
           ff -i fixtures/src_stereo.wav -c:a libmp3lame -b:a 128k -id3v2_version 3 -metadata title=Test fixtures/stereo_id3.mp3
           ff -i fixtures/src_stereo.wav -c:a flac fixtures/stereo.flac
           ff -i fixtures/src_stereo.wav -c:a libvorbis -q:a 4 fixtures/stereo.ogg
+          ff -i fixtures/src_stereo.wav -c:a aac -profile:a aac_low -b:a 128k fixtures/stereo_aac.m4a
+          ff -i fixtures/src_stereo.wav -c:a aac -profile:a aac_low -b:a 128k -f adts fixtures/stereo_adts.aac
           ff -f lavfi -i "sine=frequency=330:duration=3:sample_rate=22050" -ac 1 -c:a libmp3lame -b:a 64k fixtures/mono22k.mp3
           # MP3 with an embedded cover picture: the decoder must skip the picture, not keep it.
           cover="$RUNNER_TEMP/cover.jpg"
