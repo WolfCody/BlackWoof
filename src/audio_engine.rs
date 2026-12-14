@@ -55,7 +55,7 @@ pub trait Sink {
         0
     }
     /// Lets buffered audio play out, then stops. Gives up early if `should_abort()` is true.
-    fn drain(&mut self, should_abort: &dyn Fn() -> bool);
+    fn drain(&mut self, should_abort: &dyn Fn() -> bool) -> Result<(), Error>;
     /// Stops at once and releases the output. Safe to call repeatedly.
     fn close(&mut self);
 }
@@ -343,6 +343,7 @@ impl Engine {
 
     /// Volume factor for everything played from now on (1.0 = unchanged). Used for ducking.
     pub fn set_gain(&self, gain: f32) {
+        let gain = if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 1.0 };
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
     }
 
@@ -531,15 +532,12 @@ fn play_track(
     let info = dec.info();
     shared.set_rate(info.sample_rate);
     if start_ms > 0 {
-        // Restoring a saved position: a failure only means starting from where we are.
+        // Never hide decoder errors during a seek: playback from a wrong position
+        // would also make the saved progress inaccurate.
         let frames = start_ms.saturating_mul(u64::from(info.sample_rate)) / 1000;
         let should_stop = || shared.flags().0;
-        let restored = if shared.mode == SoundMode::Gaming {
-            dec.skip_frames_lite_until(frames, &should_stop)
-        } else {
-            dec.skip_frames_until(frames, &should_stop)
-        };
-        if matches!(restored, Ok(false)) {
+        let restored = dec.skip_frames_until(frames, &should_stop);
+        if shared.flags().0 || !restored? {
             return Ok(State::Stopped);
         }
     }
@@ -552,20 +550,60 @@ fn play_track(
     let mut eq = Equalizer::new(Arc::clone(&shared.eq), info.sample_rate, info.channels as usize);
     let mut pb = Playback { started: false, paused: false, reopen_left: MAX_REOPEN };
     let result = pump(shared, &mut dec, &mut *sink, &mut buf, &mut eq, info, &mut pb);
-    if matches!(result, Ok(State::Ended)) {
-        // Natural end: let the buffered tail play out (a stop request cuts it short).
-        sink.drain(&|| shared.flags().0);
-    }
+    let drain_result = if matches!(result, Ok(State::Ended)) {
+        // A failed tail is not a natural end and must not auto-advance.
+        sink.drain(&|| shared.flags().0)
+    } else {
+        Ok(())
+    };
     sink.close();
     // STOP during EOF drain is not a natural end. Never auto-advance in response.
     if matches!(result, Ok(State::Ended)) && shared.flags().0 {
         return Ok(State::Stopped);
     }
+    drain_result?;
     match result {
         // Played to the very end, and the file's own checksum says the audio is not what was
         // encoded: say so after the music, not instead of it.
         Ok(State::Ended) if dec.checksum_failed() => Err(Error::new(ErrorKind::Corrupt)),
         other => other,
+    }
+}
+
+/// Smooth live system ducking, with an exact unity bypass and one gain per frame.
+struct GainRamp {
+    current: f64,
+    target: f64,
+    step: f64,
+    remaining: usize,
+    frames: usize,
+}
+
+impl GainRamp {
+    fn new(gain: f32, rate: u32) -> Self {
+        let gain = f64::from(gain);
+        Self { current: gain, target: gain, step: 0.0, remaining: 0,
+            frames: (rate as usize / 100).max(1) }
+    }
+
+    fn process(&mut self, samples: &mut [f64], channels: usize, target: f32) {
+        let target = f64::from(target);
+        if target != self.target {
+            self.target = target;
+            self.remaining = self.frames;
+            self.step = (target - self.current) / self.frames as f64;
+        }
+        let frames = (samples.len() / channels).min(self.remaining);
+        let (ramp, steady) = samples.split_at_mut(frames * channels);
+        for frame in ramp.chunks_exact_mut(channels) {
+            self.current += self.step;
+            self.remaining -= 1;
+            if self.remaining == 0 { self.current = self.target; }
+            for sample in frame { *sample *= self.current; }
+        }
+        if self.current != 1.0 {
+            for sample in steady { *sample *= self.current; }
+        }
     }
 }
 
@@ -582,6 +620,7 @@ fn pump(
     if shared.flags().1 {
         if gate(shared, sink, info, pb)? == Flow::Stop { return Ok(State::Stopped); }
     }
+    let mut volume = GainRamp::new(f32::from_bits(shared.gain.load(Ordering::Relaxed)), info.sample_rate);
     shared.set_state(State::Playing);
     loop {
         if shared.mode == SoundMode::Gaming {
@@ -594,11 +633,7 @@ fn pump(
         let read = dec.read(buf, CHUNK_FRAMES);
         eq.process(buf);
         let gain = f32::from_bits(shared.gain.load(Ordering::Relaxed));
-        if gain < 0.999 {
-            for sample in buf.iter_mut() {
-                *sample *= f64::from(gain);
-            }
-        }
+        volume.process(buf, info.channels as usize, gain);
         // Play what was decoded even if the read then ended or failed.
         if !buf.is_empty() && write_all(shared, sink, buf, info, pb)? == Flow::Stop {
             return Ok(State::Stopped);
@@ -733,6 +768,7 @@ mod tests {
     struct Cfg {
         delay_ms: u64,
         hold_drain: bool,
+        fail_drain: bool,
         fail_open: bool,
         panic_open: bool,
         fail_all_writes: bool,
@@ -789,7 +825,7 @@ mod tests {
             Ok(frames)
         }
 
-        fn drain(&mut self, should_abort: &dyn Fn() -> bool) {
+        fn drain(&mut self, should_abort: &dyn Fn() -> bool) -> Result<(), Error> {
             lock(&self.rec).drained = true;
             if self.cfg.hold_drain {
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -797,6 +833,10 @@ mod tests {
                     thread::sleep(Duration::from_millis(2));
                 }
             }
+            if self.cfg.fail_drain {
+                return Err(Error::new(ErrorKind::OutputWrite));
+            }
+            Ok(())
         }
 
         fn close(&mut self) {
@@ -856,6 +896,17 @@ mod tests {
         assert_eq!(got[0].0, "content://old-track");
         assert_eq!(got[0].1.title.as_deref(), Some("Тестовая композиция"));
         assert_eq!(got[0].1.artist.as_deref(), Some("DzekiWolf test"));
+    }
+
+    #[test]
+    fn a_failed_output_tail_is_not_a_natural_end() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { fail_drain: true, ..Cfg::default() });
+        e.play(open_temp(&wav_bytes(44_100, 1, 2000))).unwrap();
+        assert_eq!(wait_final(&e, 5), (State::Failed, Some(ErrorKind::OutputWrite)));
+        assert_eq!(lock(&rec).closes, 1);
+        e.shutdown();
     }
 
     #[test]
@@ -1308,6 +1359,25 @@ mod tests {
         assert_eq!(wait_final(&e, 20).0, State::Ended);
         e.shutdown();
         assert_eq!(*lock(&modes), vec![SoundMode::Gaming, SoundMode::Professional]);
+    }
+
+    #[test]
+    fn ducking_ramps_across_chunks_and_restores_exact_unity() {
+        let mut gain = GainRamp::new(1.0, 48_000);
+        let mut first = vec![0.5; 2 * 100];
+        gain.process(&mut first, 2, 0.5);
+        assert!(first[0] < 0.5 && first[0] > 0.49);
+        assert!(first.chunks_exact(2).all(|f| f[0] == f[1]));
+        let mut rest = vec![0.5; 2 * 400];
+        gain.process(&mut rest, 2, 0.5);
+        assert_eq!(&rest[760..], &[0.25; 40]);
+        let mut up = vec![0.5; 2 * 500];
+        gain.process(&mut up, 2, 1.0);
+        assert_eq!(&up[960..], &[0.5; 40]);
+        let original = vec![0.123456789012345; 32];
+        let mut bypass = original.clone();
+        gain.process(&mut bypass, 2, 1.0);
+        assert_eq!(bypass, original);
     }
 
     #[test]

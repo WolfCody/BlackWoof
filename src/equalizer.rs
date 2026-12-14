@@ -1,4 +1,4 @@
-//! Ten-band graphic equalizer. Session-only: the settings live in RAM and are never saved.
+//! Ten-band graphic equalizer. Live settings are shared; the controller persists preferences.
 //!
 //! Two halves:
 //! * `EqControl` is the settings, shared between the screen (controller) and the playback
@@ -7,10 +7,10 @@
 //!   the version and, only if it changed, rebuilds its coefficients. No locks while filtering.
 //!
 //! Quality rules:
-//! * Off, or on with every band at 0 dB: the samples are not touched at all (bit-exact).
+//! * Off, or on with every band at 0 dB: steady samples are untouched (bit-exact).
 //! * The filter maths and Professional audio path run in f64; Flat/off remains an exact bypass.
-//! * A boost never clips: the preamp is the measured peak of the combined response, so a
-//!   full-scale tone cannot leave the +-1.0 range. Cuts alone need no preamp.
+//! * Preamp compensates the estimated peak frequency response. This protects steady tones,
+//!   not arbitrary transient or intersample peaks. No hidden limiter is applied.
 //! * A band whose centre lies too close to the Nyquist frequency is skipped (low sample
 //!   rates), never folded.
 //! * No dither, no limiter, no resampling: nothing that could colour the sound.
@@ -61,10 +61,13 @@ pub enum EqPreset {
     Vocal,
     Acoustic,
     Podcast,
+    LoFi,
+    Punk,
+    DeepWave,
 }
 
 impl EqPreset {
-    pub const ALL: [EqPreset; 10] = [
+    pub const ALL: [EqPreset; 13] = [
         Self::Flat,
         Self::BassBoost,
         Self::Pop,
@@ -75,6 +78,9 @@ impl EqPreset {
         Self::Vocal,
         Self::Acoustic,
         Self::Podcast,
+        Self::LoFi,
+        Self::Punk,
+        Self::DeepWave,
     ];
 
     pub fn from_index(index: usize) -> Option<Self> {
@@ -93,6 +99,12 @@ impl EqPreset {
             Self::Vocal => [-3, -2, 0, 2, 4, 4, 2, 1, 0, -1],
             Self::Acoustic => [2, 2, 1, 0, 1, 2, 2, 1, 1, 2],
             Self::Podcast => [-4, -3, -1, 2, 4, 4, 2, 1, -2, -4],
+            // Warm bass and softly rolled-off treble; no added noise or distortion.
+            Self::LoFi => [1, 3, 2, 1, 0, -1, -2, -3, -5, -6],
+            // Guitar/vocal presence, punchy upper bass, controlled fizz.
+            Self::Punk => [-2, 1, 2, 1, 0, 2, 4, 3, 1, -1],
+            // Wave / Hardwave: sub-bass emphasis, clear low mids, soft treble.
+            Self::DeepWave => [5, 4, 1, -2, -1, 0, 1, 0, -2, -3],
         }
     }
 
@@ -269,22 +281,80 @@ fn peak_db(coefs: &[Coef], rate: f64) -> f64 {
     best.max(response((a + b) / 2.0))
 }
 
-/// The filter for one playback. Mono and stereo (any channel count works).
+/// A filter bank with its own history. Two preallocated banks are used only while
+/// changing the effective EQ response; steady playback evaluates just one.
+struct Filter {
+    gains: [i8; BANDS],
+    coefs: [Coef; BANDS],
+    active: Vec<usize>,
+    pre: f64,
+    state: Vec<[f64; 2]>,
+}
+
+impl Filter {
+    fn new(channels: usize) -> Self {
+        Self {
+            gains: [0; BANDS],
+            coefs: [Coef::default(); BANDS],
+            active: Vec::with_capacity(BANDS),
+            pre: 1.0,
+            state: vec![[0.0; 2]; BANDS * channels],
+        }
+    }
+
+    fn rebuild(&mut self, gains: [i8; BANDS], rate: f64) {
+        self.gains = gains;
+        self.active.clear();
+        self.state.fill([0.0; 2]);
+        let mut used = [Coef::default(); BANDS];
+        for (band, gain) in gains.into_iter().enumerate() {
+            if gain != 0 {
+                self.coefs[band] = peaking(FREQS_HZ[band], f64::from(gain), rate);
+                used[self.active.len()] = self.coefs[band];
+                self.active.push(band);
+            }
+        }
+        self.pre = if self.active.is_empty() { 1.0 } else {
+            let peak = peak_db(&used[..self.active.len()], rate).max(0.0);
+            10f64.powf(-peak / 20.0)
+        };
+    }
+
+    #[inline]
+    fn sample(&mut self, sample: f64, ch: usize, channels: usize) -> f64 {
+        if self.active.is_empty() { return sample; }
+        let mut x = sample * self.pre;
+        for &band in &self.active {
+            let c = &self.coefs[band];
+            let z = &mut self.state[band * channels + ch];
+            let y = c.b0 * x + z[0];
+            z[0] = c.b1 * x - c.a1 * y + z[1];
+            z[1] = c.b2 * x - c.a2 * y;
+            x = y;
+        }
+        x
+    }
+
+    fn flush_tiny(&mut self) {
+        for z in &mut self.state {
+            for v in z {
+                if v.abs() < TINY { *v = 0.0; }
+            }
+        }
+    }
+}
+
+/// The filter for one playback. Transition between responses rather than abruptly
+/// reusing filter history with different coefficients.
 pub struct Equalizer {
     control: Arc<EqControl>,
     rate: f64,
     channels: usize,
-    /// Version of the settings the coefficients were built from.
     seen: Option<u32>,
-    coefs: [Coef; BANDS],
-    /// Bands that filter right now, in order.
-    active: Vec<usize>,
-    /// Which bands were active at the last rebuild (a newly active band starts from silence).
-    was_active: [bool; BANDS],
-    /// Linear preamp in front of the filters.
-    pre: f64,
-    /// Two delay values per band and channel: `state[band * channels + channel]`.
-    state: Vec<[f64; 2]>,
+    current: Filter,
+    previous: Filter,
+    transition_frames: usize,
+    remaining: usize,
 }
 
 impl Equalizer {
@@ -295,83 +365,62 @@ impl Equalizer {
             rate: f64::from(sample_rate.max(1)),
             channels,
             seen: None,
-            coefs: [Coef::default(); BANDS],
-            active: Vec::with_capacity(BANDS),
-            was_active: [false; BANDS],
-            pre: 1.0,
-            state: vec![[0.0; 2]; BANDS * channels],
+            current: Filter::new(channels),
+            previous: Filter::new(channels),
+            transition_frames: ((u64::from(sample_rate) * 40 / 1000) as usize).max(1),
+            remaining: 0,
         }
     }
 
-    /// Filters interleaved samples in place. Call between chunks only: it first picks up any
-    /// change of the settings.
+    /// First settings are applied exactly. Live changes crossfade for 40 ms across
+    /// chunk boundaries; rapid edits coalesce until the running fade finishes.
     pub fn process(&mut self, samples: &mut [f64]) {
         self.refresh();
-        if self.active.is_empty() {
-            return;
-        }
         let channels = self.channels;
-        let pre = self.pre;
-        for frame in samples.chunks_exact_mut(channels) {
+        let frames = (samples.len() / channels).min(self.remaining);
+        let (transition, steady) = samples.split_at_mut(frames * channels);
+        for frame in transition.chunks_exact_mut(channels) {
+            let mix = 1.0 - self.remaining as f64 / self.transition_frames as f64;
             for (ch, sample) in frame.iter_mut().enumerate() {
-                let mut x = *sample * pre;
-                for &band in &self.active {
-                    let c = &self.coefs[band];
-                    let z = &mut self.state[band * channels + ch];
-                    // Direct form II transposed.
-                    let y = c.b0 * x + z[0];
-                    z[0] = c.b1 * x - c.a1 * y + z[1];
-                    z[1] = c.b2 * x - c.a2 * y;
-                    x = y;
-                }
-                *sample = x;
+                let old = self.previous.sample(*sample, ch, channels);
+                let new = self.current.sample(*sample, ch, channels);
+                *sample = if self.remaining == self.transition_frames { old }
+                    else { old * (1.0 - mix) + new * mix };
             }
+            self.remaining -= 1;
         }
-        for z in self.state.iter_mut() {
-            for v in z.iter_mut() {
-                if v.abs() < TINY {
-                    *v = 0.0;
+        if frames != 0 && self.remaining != 0 { self.previous.flush_tiny(); }
+        if !self.current.active.is_empty() {
+            for frame in steady.chunks_exact_mut(channels) {
+                for (ch, sample) in frame.iter_mut().enumerate() {
+                    *sample = self.current.sample(*sample, ch, channels);
                 }
             }
+            self.current.flush_tiny();
         }
     }
 
     fn refresh(&mut self) {
+        if self.remaining != 0 { return; }
         let version = self.control.version();
-        if self.seen == Some(version) {
-            return;
-        }
-        // Version first, settings second: a change in between is simply picked up next time.
-        self.seen = Some(version);
+        if self.seen == Some(version) { return; }
         let settings = self.control.get();
-        self.rebuild(&settings);
-    }
-
-    fn rebuild(&mut self, settings: &EqSettings) {
-        let limit = MAX_FREQ_RATIO * self.rate;
-        self.active.clear();
-        let mut used = [Coef::default(); BANDS];
-        for band in 0..BANDS {
-            let gain = settings.gains[band];
-            let on = settings.enabled && gain != 0 && FREQS_HZ[band] <= limit;
-            if on {
-                self.coefs[band] = peaking(FREQS_HZ[band], f64::from(gain), self.rate);
-                used[self.active.len()] = self.coefs[band];
-                self.active.push(band);
-                if !self.was_active[band] {
-                    for ch in 0..self.channels {
-                        self.state[band * self.channels + ch] = [0.0; 2];
-                    }
-                }
+        let mut gains = settings.gains;
+        for (band, gain) in gains.iter_mut().enumerate() {
+            if !settings.enabled || FREQS_HZ[band] > MAX_FREQ_RATIO * self.rate {
+                *gain = 0;
             }
-            self.was_active[band] = on;
         }
-        self.pre = if self.active.is_empty() {
-            1.0
+        let initial = self.seen.is_none();
+        self.seen = Some(version);
+        if gains == self.current.gains { return; }
+        if initial {
+            self.current.rebuild(gains, self.rate);
         } else {
-            let peak = peak_db(&used[..self.active.len()], self.rate).max(0.0);
-            10f64.powf(-peak / 20.0)
-        };
+            std::mem::swap(&mut self.current, &mut self.previous);
+            self.current.rebuild(gains, self.rate);
+            self.remaining = self.transition_frames;
+        }
     }
 }
 
@@ -540,7 +589,7 @@ mod tests {
         ctl.toggle(); // off
         let mut data = original.clone();
         eq.process(&mut data);
-        assert_eq!(data, original, "off again: untouched");
+        assert_eq!(&data[1764..], &original[1764..], "off after 40 ms: untouched");
 
         ctl.toggle(); // on again: starts from silence, no leftover state
         let mut first = original.clone();
@@ -548,7 +597,30 @@ mod tests {
         let mut fresh_eq = Equalizer::new(Arc::clone(&ctl), 44_100, 1);
         let mut second = original.clone();
         fresh_eq.process(&mut second);
-        assert_eq!(first, second, "a band that was off starts from a clean state");
+        assert_eq!(&first[1764..], &second[1764..], "new filter settles to the fresh response");
+    }
+
+    #[test]
+    fn live_eq_transition_is_frame_aligned_and_survives_short_chunks() {
+        let ctl = Arc::new(EqControl::new());
+        let mut eq = Equalizer::new(Arc::clone(&ctl), 48_000, 2);
+        let mut initial = vec![0.25; 16];
+        eq.process(&mut initial);
+        ctl.adjust(5, 12);
+        let mut first = vec![0.25; 2];
+        eq.process(&mut first);
+        assert_eq!(first, vec![0.25; 2], "first frame continues old response");
+        ctl.toggle(); // latest request must not reset an in-flight fade
+        let mut middle = vec![0.25; 2 * 1919];
+        eq.process(&mut middle);
+        assert_eq!(eq.remaining, 0);
+        assert!(middle.chunks_exact(2).all(|f| f[0] == f[1] && f[0].is_finite()));
+        let mut off = vec![0.25; 2 * 1930];
+        eq.process(&mut off);
+        assert_eq!(&off[3840..], &[0.25; 20]);
+        let mut next = vec![0.25; 32];
+        eq.process(&mut next);
+        assert_eq!(next, vec![0.25; 32]);
     }
 
     #[test]
@@ -573,14 +645,35 @@ mod tests {
 
     #[test]
     fn all_named_presets_stay_within_the_supported_gain_range() {
-        assert_eq!(EqPreset::ALL.len(), 10);
-        for preset in EqPreset::ALL {
+        assert_eq!(EqPreset::ALL.len(), 13);
+        for (index, preset) in EqPreset::ALL.into_iter().enumerate() {
+            assert_eq!(preset as usize, index);
+            assert_eq!(EqPreset::from_index(index), Some(preset));
+            assert_eq!(EqPreset::from_settings(EqSettings { enabled: preset.enabled(), gains: preset.gains() }), Some(preset));
             for gain in preset.gains() {
                 assert!((MIN_GAIN_DB..=MAX_GAIN_DB).contains(&gain), "{preset:?}: {gain}");
             }
         }
         assert!(!EqPreset::Flat.enabled());
         assert!(EqPreset::Rock.enabled());
+    }
+
+    #[test]
+    fn new_genre_presets_have_the_intended_relative_response() {
+        // Compare steady tones at equal input level, so automatic preamp cancels out.
+        let response = |preset: EqPreset, freq: f64, rate: u32| {
+            let mut eq = Equalizer::new(control(true, preset.gains()), rate, 1);
+            let mut data = sine(freq, f64::from(rate), rate as usize, 0.25);
+            eq.process(&mut data);
+            assert!(data.iter().all(|s| s.is_finite()));
+            peak_after(&data, rate as usize / 2)
+        };
+        for rate in [44_100, 48_000, 96_000] {
+            assert!(response(EqPreset::LoFi, 63.0, rate) > response(EqPreset::LoFi, 8_000.0, rate));
+            assert!(response(EqPreset::Punk, 2_000.0, rate) > response(EqPreset::Punk, 31.5, rate));
+            assert!(response(EqPreset::DeepWave, 31.5, rate) > response(EqPreset::DeepWave, 250.0, rate));
+            assert!(response(EqPreset::DeepWave, 63.0, rate) > response(EqPreset::DeepWave, 8_000.0, rate));
+        }
     }
 
     #[test]

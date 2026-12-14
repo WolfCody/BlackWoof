@@ -46,8 +46,8 @@ pub const FILL_MS: usize = 500;
 /// need game-like startup latency; the existing 500 ms steady-state limit is unchanged.
 const PRIME_MS: usize = 200;
 const EDGE_MS: usize = 5;
-/// The ring can hold the fill target at the highest supported rate plus one write.
-const RING_FRAMES: usize = MAX_RATE as usize * FILL_MS / 1000 + 32_768;
+/// Ring capacity in frames is based on the actual device grant, not the source rate.
+fn fill_frames(rate: u32) -> usize { (rate as usize * FILL_MS / 1000).max(1) }
 /// The callback converts in pieces of at most this many frames (its scratch buffer).
 const SCRATCH_FRAMES: usize = 4096;
 /// Input frames per resampler call.
@@ -198,6 +198,15 @@ impl Pipe {
 }
 
 impl Feeder {
+    /// Replace the empty negotiation ring before the stream's first start. The callback
+    /// user-data address, format, scratch and edge ramp do not change.
+    pub fn prepare_ring(&mut self, frames: usize, channels: usize) -> Pipe {
+        let capacity = frames * channels;
+        let (producer, consumer) = RingBuffer::new(capacity);
+        self.consumer = consumer;
+        Pipe { producer, capacity, channels }
+    }
+
     /// Called once the stream's format is known and before it starts (allocates).
     pub fn configure(&mut self, format: OutFormat, channels: usize) {
         self.format = format;
@@ -340,6 +349,8 @@ pub trait Device {
     /// One attempt to open a stream. On success the stream is open but not started, and the
     /// feeder has been configured for what was granted.
     fn try_open(&mut self, request: &Request) -> Option<Granted>;
+    /// Install the final ring after negotiation, strictly before the first start.
+    fn prepare_ring(&mut self, frames: usize, channels: usize) -> Option<Pipe>;
     /// Closes the stream of the last successful `try_open`; the feeder stays for the next try.
     fn discard(&mut self);
     fn start(&mut self) -> bool;
@@ -454,7 +465,7 @@ impl Resample {
             channels,
             rate_in: u64::from(rate_in),
             rate_out: u64::from(rate_out),
-            pending: Vec::with_capacity((RESAMPLE_CHUNK + 8192) * channels),
+            pending: Vec::with_capacity(RESAMPLE_CHUNK * channels),
             out64,
             skip,
             total_in: 0,
@@ -464,10 +475,22 @@ impl Resample {
 
     /// Converts `input` (interleaved, whole frames) and appends the result to `out`.
     pub fn process(&mut self, input: &[f64], out: &mut Vec<f64>) -> Result<(), Error> {
+        if input.len() % self.channels != 0 {
+            return Err(internal());
+        }
         self.total_in += (input.len() / self.channels) as u64;
-        self.pending.extend_from_slice(input);
-        while self.pending.len() >= RESAMPLE_CHUNK * self.channels {
-            self.run_chunk(out, None)?;
+        // Stage at most one fixed-input block at a time. Appending an entire
+        // decoder packet and draining the front repeatedly moved its remaining
+        // samples on every resampler call.
+        let mut remaining = input;
+        while !remaining.is_empty() {
+            let need = RESAMPLE_CHUNK * self.channels;
+            let take = (need - self.pending.len()).min(remaining.len());
+            self.pending.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.pending.len() == need {
+                self.run_chunk(out, None)?;
+            }
         }
         Ok(())
     }
@@ -485,6 +508,9 @@ impl Resample {
             }
             self.run_chunk(out, Some(expected))?;
             rounds += 1;
+        }
+        if self.total_out != expected {
+            return Err(internal());
         }
         self.pending.clear();
         Ok(())
@@ -534,7 +560,7 @@ struct Open {
 impl Open {
     /// Samples the ring may hold: `FILL_MS` of the device's rate.
     fn target(&self) -> usize {
-        self.granted.rate as usize * FILL_MS / 1000 * self.input.channels as usize
+        fill_frames(self.granted.rate) * self.input.channels as usize
     }
 
     /// Pushes as much of `pending` as the ring takes.
@@ -603,9 +629,19 @@ impl<D: Device> Sink for UltraSink<D> {
     fn open(&mut self, info: StreamInfo) -> Result<(), Error> {
         self.close();
         let channels = info.channels as usize;
-        let (pipe, feeder) = ring(RING_FRAMES, channels);
+        if !(1..=2).contains(&channels) || info.sample_rate == 0 || info.sample_rate > MAX_RATE {
+            return Err(Error::new(ErrorKind::OutputOpen));
+        }
+        // AAudio needs a stable callback object during negotiation, but no PCM is
+        // produced until the granted stream is known. Avoid the maximum-rate allocation.
+        let (placeholder, feeder) = ring(1, channels);
         self.dev.attach(feeder);
+        drop(placeholder);
         let Some(granted) = negotiate(info, &mut self.dev) else {
+            self.dev.close();
+            return Err(Error::new(ErrorKind::OutputOpen));
+        };
+        let Some(pipe) = self.dev.prepare_ring(fill_frames(granted.rate), channels) else {
             self.dev.close();
             return Err(Error::new(ErrorKind::OutputOpen));
         };
@@ -718,49 +754,47 @@ impl<D: Device> Sink for UltraSink<D> {
         device_frames * u64::from(o.input.sample_rate) / u64::from(o.granted.rate)
     }
 
-    fn drain(&mut self, should_abort: &dyn Fn() -> bool) {
+    fn drain(&mut self, should_abort: &dyn Fn() -> bool) -> Result<(), Error> {
         let Some(o) = self.open.as_mut() else {
-            return;
+            return Err(Error::new(ErrorKind::OutputWrite));
         };
-        if should_abort() || self.dev.failed() {
-            return;
-        }
+        if should_abort() { return Ok(()); }
+        let failed = Error::new(ErrorKind::OutputWrite);
+        if self.dev.failed() { return Err(failed); }
         if let Some(resample) = o.resample.as_mut() {
-            let _ = resample.flush(&mut o.pending);
+            resample.flush(&mut o.pending)?;
         }
         // Short resampled tracks may produce their first samples only during flush.
         o.flush_pending();
         o.start_requested = true;
-        if o.start_buffered(&mut self.dev, true).is_err() || !o.running {
-            return;
+        o.start_buffered(&mut self.dev, true)?;
+        if !o.running {
+            // No PCM remains (e.g. a seek exactly to EOF).
+            return if o.pipe.level() == 0 && o.pending_left() == 0 {
+                Ok(())
+            } else { Err(failed) };
         }
-        let mut waited = 0u64;
+        let deadline = Instant::now() + Duration::from_millis(DRAIN_MAX_MS);
         loop {
+            if should_abort() { return Ok(()); }
+            if self.dev.failed() { return Err(failed); }
             o.flush_pending();
-            if o.pending_left() == 0 || should_abort() || self.dev.failed() {
-                break;
-            }
+            if o.pending_left() == 0 && o.pipe.level() == 0 { break; }
+            if Instant::now() >= deadline { return Err(failed); }
             thread::sleep(POLL);
-            waited += POLL.as_millis() as u64;
-            if waited > DRAIN_MAX_MS {
-                return;
-            }
         }
-        // Then the ring, then the stream's own buffer.
-        while o.pipe.level() > 0 && !should_abort() && !self.dev.failed() {
-            thread::sleep(POLL);
-            waited += POLL.as_millis() as u64;
-            if waited > DRAIN_MAX_MS {
-                return;
-            }
-        }
+        // The device queue is an estimate, not a hardware timestamp.
         let tail_ms = self.dev.buffered_frames() * 1000 / u64::from(o.granted.rate) + 20;
-        let mut slept = 0;
-        while slept < tail_ms.min(DRAIN_MAX_MS) && !should_abort() {
+        let tail_deadline = Instant::now() + Duration::from_millis(tail_ms.min(DRAIN_MAX_MS));
+        while Instant::now() < tail_deadline {
+            if should_abort() { return Ok(()); }
+            if self.dev.failed() { return Err(failed); }
             thread::sleep(Duration::from_millis(5));
-            slept += 5;
         }
-        o.drained = !should_abort() && !self.dev.failed() && o.pipe.level() == 0 && o.pending_left() == 0;
+        if should_abort() { return Ok(()); }
+        if self.dev.failed() { return Err(failed); }
+        o.drained = true;
+        Ok(())
     }
 
     fn close(&mut self) {
@@ -1163,6 +1197,11 @@ mod tests {
             Some(granted)
         }
 
+        fn prepare_ring(&mut self, frames: usize, channels: usize) -> Option<Pipe> {
+            if self.runner.is_some() || self.granted.is_none() { return None; }
+            Some(self.feeder.as_mut()?.prepare_ring(frames, channels))
+        }
+
         fn discard(&mut self) {
             self.granted = None;
         }
@@ -1375,6 +1414,39 @@ mod tests {
     }
 
     #[test]
+    fn ring_capacity_tracks_granted_rate_and_channel_count() {
+        for (source, rate, channels) in [(44_100, 48_000, 2), (96_000, 96_000, 1), (384_000, 384_000, 2)] {
+            let dev = FakeDevice::new(vec![rate], rate, OutFormat::I32, true, false, false);
+            let mut sink = UltraSink::new(dev);
+            let mut info = stereo(source);
+            info.channels = channels;
+            sink.open(info).unwrap();
+            let o = sink.open.as_ref().unwrap();
+            assert_eq!(o.granted.rate, rate);
+            assert_eq!(o.pipe.capacity, fill_frames(rate) * channels as usize);
+            assert_eq!(o.pipe.capacity, o.target());
+            assert_eq!(o.pipe.level(), 0);
+            sink.close();
+        }
+    }
+
+    #[test]
+    fn resizing_negotiation_ring_keeps_configured_feeder_and_exact_pcm() {
+        let (_placeholder, mut feeder) = ring(1, 2);
+        feeder.configure(OutFormat::I32, 2);
+        let mut pipe = feeder.prepare_ring(4, 2);
+        let pcm = pattern(8);
+        assert_eq!(pipe.push(&pcm, 8), 8);
+        assert_eq!(feeder.format, OutFormat::I32);
+        assert_eq!(feeder.channels, 2);
+        assert_eq!(pipe.level(), 8);
+        let mut out = [0.0; 8];
+        assert_eq!(feeder.consumer.pop_partial_slice(&mut out).0.len(), 8);
+        assert_eq!(out.as_slice(), pcm.as_slice());
+        assert_eq!(pipe.level(), 0);
+    }
+
+    #[test]
     fn a_device_that_takes_nothing_gives_none() {
         struct Dead;
         impl Device for Dead {
@@ -1382,6 +1454,7 @@ mod tests {
             fn try_open(&mut self, _: &Request) -> Option<Granted> {
                 None
             }
+            fn prepare_ring(&mut self, _: usize, _: usize) -> Option<Pipe> { None }
             fn discard(&mut self) {}
             fn start(&mut self) -> bool {
                 false
@@ -1479,6 +1552,31 @@ mod tests {
         fragmented.flush(&mut actual).unwrap();
         assert_eq!(actual.len(), (12_345u64 * 44_100).div_ceil(96_000) as usize * 2);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn large_resampler_packets_do_not_grow_the_input_staging_buffer() {
+        let mut r = Resample::new(96_000, 48_000, 2).unwrap();
+        let capacity = r.pending.capacity();
+        let data = sine(997.0, 96_000.0, 32_771, 2);
+        let mut out = Vec::new();
+        r.process(&data[..6], &mut out).unwrap();
+        r.process(&data[6..], &mut out).unwrap();
+        assert_eq!(r.pending.capacity(), capacity);
+        assert!(r.pending.len() < RESAMPLE_CHUNK * 2);
+        r.flush(&mut out).unwrap();
+        assert_eq!(out.len(), 32_771u64.div_ceil(2) as usize * 2);
+        assert_eq!(r.pending.capacity(), capacity);
+    }
+
+    #[test]
+    fn resampler_rejects_incomplete_interleaved_frames() {
+        let mut r = Resample::new(96_000, 48_000, 2).unwrap();
+        let mut out = Vec::new();
+        assert!(r.process(&[0.0], &mut out).is_err());
+        assert_eq!(r.total_in, 0);
+        assert!(r.pending.is_empty());
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -1625,7 +1723,7 @@ mod tests {
         assert!(!running.load(Ordering::SeqCst));
         assert_eq!(sink.write(&input[input.len()-2..]).unwrap(), 1);
         assert!(running.load(Ordering::SeqCst));
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert_eq!(captured.lock().unwrap().samples, input);
     }
@@ -1641,7 +1739,7 @@ mod tests {
         let input = pattern(200);
         assert_eq!(sink.write(&input).unwrap(), 100);
         assert!(!running.load(Ordering::SeqCst));
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert_eq!(captured.lock().unwrap().samples, input);
     }
@@ -1654,7 +1752,7 @@ mod tests {
         sink.open(stereo(48_000)).unwrap();
         sink.start().unwrap();
         assert_eq!(sink.write(&pattern(200)).unwrap(), 100);
-        sink.drain(&|| true);
+        sink.drain(&|| true).unwrap();
         sink.close();
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
     }
@@ -1670,7 +1768,7 @@ mod tests {
         let input = sine(1_000.0, 44_100.0, 100, 2);
         assert_eq!(sink.write(&input).unwrap(), 100);
         assert!(!running.load(Ordering::SeqCst));
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert_eq!(captured.lock().unwrap().samples.len(), (100u64 * 48_000).div_ceil(44_100) as usize * 2);
     }
@@ -1686,7 +1784,7 @@ mod tests {
         sink.start().expect("start");
         let data = pattern(96_000 * 2); // one second: more than the 0.5 s ring target
         write_all(&mut sink, &data, 2);
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         let c = captured.lock().unwrap();
         assert_eq!(c.format, Some(OutFormat::I32));
@@ -1714,7 +1812,7 @@ mod tests {
             .map(|i| f64::from(source[i % source.len()]) / 2_147_483_648.0)
             .collect();
         write_all(&mut sink, &data, 2);
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
 
         let output = captured.lock().unwrap();
@@ -1741,7 +1839,7 @@ mod tests {
             f64::from(value) / 2_147_483_648.0
         }).collect();
         write_all(&mut sink, &data, 2);
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert_eq!(captured.lock().unwrap().samples, data);
         assert!(sink.open.is_none());
@@ -1809,7 +1907,7 @@ mod tests {
         for piece in input.chunks(2 * 4_096) {
             write_all(&mut sink, piece, 2);
         }
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         let c = captured.lock().unwrap();
         assert_eq!(c.format, Some(OutFormat::I16));
@@ -1844,7 +1942,7 @@ mod tests {
         assert_eq!(captured.lock().unwrap().samples.len(), at_pause, "paused: nothing is played");
         assert_eq!(callbacks.load(Ordering::SeqCst), calls);
         sink.start().unwrap();
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         let c = captured.lock().unwrap();
         assert_eq!(c.samples.len(), data.len(), "everything was played exactly once");
@@ -1868,6 +1966,17 @@ mod tests {
     }
 
     #[test]
+    fn drain_reports_a_disconnected_device() {
+        let dev = FakeDevice::usb_dac();
+        let failed = Arc::clone(&dev.failed);
+        let mut sink = UltraSink::new(dev);
+        sink.open(stereo(48_000)).unwrap();
+        failed.store(true, Ordering::SeqCst);
+        assert_eq!(sink.drain(&|| false).unwrap_err().kind, ErrorKind::OutputWrite);
+        assert!(sink.drain(&|| true).is_ok());
+    }
+
+    #[test]
     fn drain_obeys_the_abort_request() {
         let dev = FakeDevice::usb_dac(); // never started: the ring would never empty
         let mut sink = UltraSink::new(dev);
@@ -1880,7 +1989,7 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
             flag2.store(true, Ordering::SeqCst);
         });
-        sink.drain(&|| flag.load(Ordering::SeqCst));
+        sink.drain(&|| flag.load(Ordering::SeqCst)).unwrap();
         t.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(2), "abort was ignored");
     }
@@ -1908,7 +2017,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(no_progress < 50, "{no_progress} no-progress writes while draining");
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert!(captured.lock().unwrap().samples.len() > 2 * 70_000, "all of it was played");
     }
@@ -1926,7 +2035,7 @@ mod tests {
         sink.start().unwrap();
         let data = pattern(10_000);
         write_all(&mut sink, &data, 1);
-        sink.drain(&|| false);
+        sink.drain(&|| false).unwrap();
         sink.close();
         assert_eq!(captured.lock().unwrap().samples.len(), data.len());
     }

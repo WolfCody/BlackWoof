@@ -35,8 +35,9 @@ row to choose it), `[ RESET ]`, `[ BACK ]`. Range is +-12 dB in 1 dB steps. Touc
 switches the equalizer on. `RESET` sets every band to 0 dB and leaves the switch alone.
 
 Built-in profiles: Flat, Bass boost, Pop, Rock, Electronic, Classical, Jazz, Vocal, Acoustic
-and Podcast. Profiles use restrained gains (within -4..+5 dB), and the existing calculated
-headroom preamp prevents boosted bands from clipping full-scale single tones. Selecting a
+Podcast, Lo-Fi, Punk and Deep / Wave. Profiles use restrained gains (within -6..+5 dB),
+and the existing calculated headroom preamp compensates the estimated peak frequency response.
+It does not guarantee clipping immunity for arbitrary transient or intersample peaks. Selecting a
 profile updates the same live DSP controls used by manual band edits; no restart is needed.
 A later manual edit changes its label to Custom. Flat disables processing and preserves the
 bit-exact bypass. Profiles are restored via their EQ settings; the separate 20-byte settings file is written only on a change.
@@ -167,3 +168,31 @@ Owner clarified the reported sound was heard over Bluetooth and could be in the 
 ### Short click on rapid track switching
 
 Owner reports a brief click during rapid switching. The old callback stream was previously cut with pause/close, potentially at nonzero amplitude. Android Professional output now opts into a 5 ms sample-frame gain ramp on a new stream and a 5 ms ramp to zero before interrupted close, with the same gain for both channels. Only those edges change PCM; steady-state samples are untouched. The fade-out is best effort: wait up to 80 ms for a subsequent silent callback, then requestStop and wait up to 100 ms for buffered data; a failed/disconnected route closes normally. No callback sleeps, allocations or locks, no crossfade, no change to Gaming, normal pause or the resampler. Natural EOF skips the interrupted-close ramp. This deliberately trades exact first/last transition samples and possibly a short extra switching delay for less audible discontinuity. No Bluetooth hardware guarantee. Tests cover split callback ramps, exact unity section and interrupt during fade-in. Android stop semantics: https://developer.android.com/ndk/reference/group/audio#aaudiostream_requeststop.
+
+### Live DSP transitions
+
+Live EQ response changes crossfade two independent preallocated f64 filter banks over 40 ms; rapid changes coalesce until the current transition finishes. System ducking transitions over 10 ms and uses the same gain for all channels in a frame. Initial settings apply immediately; after a transition to Flat/off or unity gain, the respective stage is again an exact bypass. No limiter, dither, resampler retuning or callback allocation. Existing buffering still delays when the user hears a change. Numerical tone tests do not establish clipping immunity for arbitrary music; hardware listening tests remain necessary.
+
+### Genre EQ additions
+
+Band gains in dB (31.5, 63, 125, 250, 500 Hz, 1, 2, 4, 8, 16 kHz):
+
+| Profile | 31.5 | 63 | 125 | 250 | 500 | 1k | 2k | 4k | 8k | 16k |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Lo-Fi | 1 | 3 | 2 | 1 | 0 | -1 | -2 | -3 | -5 | -6 |
+| Punk | -2 | 1 | 2 | 1 | 0 | 2 | 4 | 3 | 1 | -1 |
+| Deep / Wave | 5 | 4 | 1 | -2 | -1 | 0 | 1 | 0 | -2 | -3 |
+
+Deep / Wave is a suggested voicing inspired by the owner's description of Forsch — Before, not a measured track-specific correction. Lo-Fi adds warmth without artificial crackle; Punk emphasizes guitars and vocals; Deep / Wave emphasizes sub-bass relative to low mids and treble. No stereo widening, reverb, new filters or dependencies; perceived space comes from the source recording. Existing preset indices and the 20-byte settings format are unchanged.
+
+### Granted-rate ring allocation
+
+Professional negotiation uses a one-frame placeholder ring until the actual device rate is known. Before the first callback start, it installs a ring holding 500 ms of interleaved f64 PCM at the granted rate; the callback object and edge ramp remain intact. Stereo 48 kHz ring storage is 384,000 bytes versus the old 3,596,288 bytes (384 kHz plus 32,768 frames). This is a buffer allocation comparison, not a measured process RSS or battery saving. The 200 ms prime target, 500 ms steady fill, precision, negotiation preferences, callback behavior and resampling are unchanged. A failed candidate's disconnect flag is reset only before another open attempt, after its stream has closed. Host and physical-device validation remain distinct.
+
+### Exact position restore without discarded PCM copies
+
+Both Gaming and Professional decode every skipped packet in sequence, preserving codec state and full-stream verification. Whole discarded packets no longer need conversion/interleaving to f64; only the packet containing the requested position is trimmed and retained. The skipped-sample counter stays u64. No index seeking or sample-rate/precision changes. Tests compare the restored tail against uninterrupted PCM across packet boundaries (including beyond EOF and u64::MAX) and assert correct good/bad FLAC MD5 verdicts even after skipping audio. Seek CPU/time improvement is not yet measured; decoding itself is still necessary.
+
+### Android focus gate
+
+New playback and explicit resume are initially gated until the foreground service reports an audio focus grant. A denial or manual pause clears the pending resume; a later grant must not override a manual pause. Service readiness does not request focus for a manually paused track. Abandoned Java focus listener generations are ignored. This is a playback-control change, not a DSP change. Host tests cover grant, denial, and late grant after pause; Android foreground-service, calls and Bluetooth behavior need physical-device testing.

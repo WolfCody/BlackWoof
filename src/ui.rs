@@ -38,6 +38,7 @@ pub const ID_EQ_PRESETS: i32 = 19;
 pub const ID_FOLDERS: i32 = 20;
 pub const ID_CLEAR_SEARCH: i32 = 21;
 pub const ID_STREAMER: i32 = 22;
+pub const ID_OPEN_FILE: i32 = 23;
 /// List row `i` is reported as `ID_ITEM_BASE + i`.
 pub const ID_ITEM_BASE: i32 = 1000;
 
@@ -232,6 +233,9 @@ pub fn preset_name(preset: EqPreset, lang: Lang) -> &'static str {
         (EqPreset::Vocal, Lang::Ru) => "Вокал",
         (EqPreset::Acoustic, Lang::Ru) => "Акустика",
         (EqPreset::Podcast, Lang::Ru) => "Речь",
+        (EqPreset::LoFi, Lang::Ru) => "Lo-Fi",
+        (EqPreset::Punk, Lang::Ru) => "Панк",
+        (EqPreset::DeepWave, Lang::Ru) => "Deep / Wave",
         (EqPreset::Flat, Lang::En) => "Flat",
         (EqPreset::BassBoost, Lang::En) => "Bass boost",
         (EqPreset::Pop, Lang::En) => "Pop",
@@ -242,6 +246,9 @@ pub fn preset_name(preset: EqPreset, lang: Lang) -> &'static str {
         (EqPreset::Vocal, Lang::En) => "Vocal",
         (EqPreset::Acoustic, Lang::En) => "Acoustic",
         (EqPreset::Podcast, Lang::En) => "Podcast",
+        (EqPreset::LoFi, Lang::En) => "Lo-Fi",
+        (EqPreset::Punk, Lang::En) => "Punk",
+        (EqPreset::DeepWave, Lang::En) => "Deep / Wave",
     }
 }
 
@@ -357,7 +364,8 @@ pub fn render(v: &View) -> String {
             line("T|youtube.com/@dzekiwolf".to_string());
         }
         Screen::Library => {
-            line(format!("T|{}", pick(lang, "МУЗЫКА", "MUSIC LIBRARY")));
+            line(format!("A|{}|{}|[ {} ]", pick(lang, "МУЗЫКА", "MUSIC LIBRARY"),
+                ID_OPEN_FILE, pick(lang, "ОТКРЫТЬ ФАЙЛ", "OPEN FILE")));
             line(format!("B|{}|[ {}: {} ]", ID_FOLDERS, pick(lang, "ПАПКИ", "FOLDERS"), u8::from(v.folders)));
             line(format!("Q|{}|{}", pick(lang, "ПОИСК", "SEARCH"), clean(v.query)));
             if !v.query.is_empty() {
@@ -510,6 +518,13 @@ mod tests {
                             assert!(parts.len() >= 3, "{line}");
                             assert!(parts[1].parse::<i32>().is_ok(), "{line}");
                         }
+                        "A" => {
+                            // Static heading followed by a right-aligned action.
+                            assert_eq!(parts.len(), 4, "{line}");
+                            assert!(!parts[1].is_empty());
+                            assert!(parts[2].parse::<i32>().is_ok());
+                            assert!(!parts[3].is_empty());
+                        }
                         "H" => {
                             // id|text pairs after the tag: an even number of fields
                             assert!(parts.len() >= 3 && (parts.len() - 1) % 2 == 0, "{line}");
@@ -525,6 +540,20 @@ mod tests {
                         other => panic!("unknown line type {other:?} in {line:?}"),
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_file_picker_is_visible_only_in_music_in_both_languages() {
+        for (lang, heading, label) in [(Lang::Ru, "МУЗЫКА", "ОТКРЫТЬ ФАЙЛ"),
+            (Lang::En, "MUSIC LIBRARY", "OPEN FILE")] {
+            let button = format!("A|{}|{}|[ {} ]", heading, ID_OPEN_FILE, label);
+            let music = render(&view(Screen::Library, lang));
+            assert!(music.lines().any(|line| line == button));
+            assert!(!music.contains(&format!("B|{}|", ID_OPEN_FILE)));
+            for screen in [Screen::Player, Screen::Sound, Screen::Equalizer, Screen::EqPresets] {
+                assert!(!render(&view(screen, lang)).contains(&button));
             }
         }
     }
@@ -585,6 +614,11 @@ mod tests {
         assert_eq!(preset_row_text(0, Some(EqPreset::Flat), Lang::En), "> Flat");
         assert_eq!(preset_row_text(3, Some(EqPreset::Rock), Lang::En), "> Rock");
         assert_eq!(preset_row_text(9, Some(EqPreset::Rock), Lang::Ru), "  Речь");
+        assert_eq!(preset_row_text(10, Some(EqPreset::LoFi), Lang::Ru), "> Lo-Fi");
+        assert_eq!(preset_row_text(11, Some(EqPreset::Punk), Lang::Ru), "> Панк");
+        assert_eq!(preset_row_text(11, Some(EqPreset::Punk), Lang::En), "> Punk");
+        assert_eq!(preset_row_text(12, Some(EqPreset::DeepWave), Lang::En), "> Deep / Wave");
+        assert_eq!(preset_row_text(12, Some(EqPreset::DeepWave), Lang::Ru), "> Deep / Wave");
         assert_eq!(active_preset_text(EqSettings::FLAT, Lang::En), "Flat");
         assert_eq!(
             active_preset_text(EqSettings { enabled: true, gains: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] }, Lang::En),

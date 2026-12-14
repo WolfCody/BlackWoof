@@ -24,6 +24,7 @@ final class Native {
     /** Flags returned by nativeClick / nativeCommand / nativeOpenExternal. */
     static final int EFFECT_START_SERVICE = 1;
     static final int EFFECT_REQUEST_PERMISSION = 2;
+    static final int EFFECT_OPEN_FILE = 4;
 
     /** Commands for nativeCommand (src/playback_controller.rs). */
     static final int CMD_PLAY = 1;
@@ -45,6 +46,7 @@ final class Native {
 
     /** nativeFocus value for "the audio focus request was refused". */
     static final int FOCUS_DENIED = 100;
+    static final int FOCUS_GRANTED = 101;
 
     private Native() {
     }

@@ -21,12 +21,13 @@ use crate::ui::{
     self, Lang, Note, Screen, View, ID_BACK, ID_EQ, ID_EQ_DOWN1, ID_EQ_DOWN3, ID_EQ_PRESETS,
     ID_EQ_RESET, ID_EQ_TOGGLE, ID_EQ_UP1, ID_EQ_UP3, ID_ITEM_BASE, ID_LANG, ID_MUSIC, ID_NEXT,
     ID_PLAY_PAUSE, ID_PREV, ID_RED, ID_REFRESH, ID_REPEAT, ID_SHUFFLE, ID_SOUND, EQ_PRESETS, MODES,
-    ID_FOLDERS, ID_CLEAR_SEARCH, ID_STREAMER,
+    ID_FOLDERS, ID_CLEAR_SEARCH, ID_STREAMER, ID_OPEN_FILE,
 };
 
 /// Effects returned to Java: things only an Activity or Service can do.
 pub const EFFECT_START_SERVICE: i32 = 1;
 pub const EFFECT_REQUEST_PERMISSION: i32 = 2;
+pub const EFFECT_OPEN_FILE: i32 = 4;
 
 /// Commands from the system media controls and the notification.
 pub const CMD_PLAY: i32 = 1;
@@ -48,6 +49,8 @@ pub const FOCUS_LOSS: i32 = -1;
 pub const FOCUS_LOSS_TRANSIENT: i32 = -2;
 pub const FOCUS_CAN_DUCK: i32 = -3;
 pub const FOCUS_DENIED: i32 = 100;
+/// Synchronous request result delivered asynchronously by the Java service.
+pub const FOCUS_GRANTED: i32 = 101;
 
 /// Volume while another app is speaking briefly (ducking).
 const DUCK_GAIN: f32 = 0.3;
@@ -67,6 +70,8 @@ pub trait Platform: Send + Sync {
     fn show_session(&self, state: i32, title: &str, artist: &str, actions: i32);
     fn stop_service(&self);
     fn request_focus(&self);
+    /// Android must acknowledge focus before an unpaused track may emit PCM.
+    fn requires_focus_grant(&self) -> bool { false }
     fn abandon_focus(&self);
     fn ui_changed(&self);
 }
@@ -91,6 +96,7 @@ struct Core {
     note: Note,
     /// Paused by a short audio focus loss, so it resumes by itself when focus returns.
     auto_paused: bool,
+    focus_pending: bool,
     /// The equalizer band the -3/-1/+1/+3 buttons act on.
     eq_sel: usize,
     library_loading: bool,
@@ -134,6 +140,7 @@ impl Controller {
                 red: false,
                 note: Note::None,
                 auto_paused: false,
+                focus_pending: false,
                 eq_sel: 0,
                 library_loading: false,
                 library_note: Note::None,
@@ -208,6 +215,7 @@ impl Controller {
                 }
                 ID_REPEAT => core.playlist.cycle_repeat(),
                 ID_MUSIC | ID_REFRESH => out.effects = self.open_library(&mut core, id == ID_REFRESH),
+                ID_OPEN_FILE if core.screen == Screen::Library => out.effects = EFFECT_OPEN_FILE,
                 ID_FOLDERS if core.screen == Screen::Library => {
                     core.folders = !core.folders;
                     core.folder = None;
@@ -315,7 +323,7 @@ impl Controller {
         self.platform.ui_changed();
     }
 
-    /// Android asked BLACK WOOF to open an audio file (ACTION_VIEW).
+    /// Open an audio URI from Android ACTION_VIEW or the in-app document picker.
     pub fn open_external(&self, uri: &str) -> i32 {
         let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
         let title = self.platform.display_name(uri).map(|n| strip_extension(&n)).unwrap_or_default();
@@ -347,12 +355,14 @@ impl Controller {
             let mut core = self.core();
             match cmd {
                 CMD_PLAY => {
-                    if !matches!(self.engine.state().0, State::Playing | State::Opening) {
+                    if !core.focus_pending && (!matches!(self.engine.state().0, State::Playing | State::Opening)
+                        || self.engine.pause_requested()) {
                         out = self.toggle(&mut core);
                     }
                 }
                 CMD_PAUSE => {
                     core.auto_paused = false;
+                    core.focus_pending = false;
                     self.engine.pause();
                 }
                 CMD_TOGGLE => out = self.toggle(&mut core),
@@ -360,6 +370,7 @@ impl Controller {
                 CMD_PREVIOUS => out.start = Self::step(&mut core, false),
                 CMD_STOP => {
                     core.auto_paused = false;
+                    core.focus_pending = false;
                     self.engine.stop();
                 }
                 _ => {}
@@ -377,20 +388,27 @@ impl Controller {
     pub fn on_focus(&self, change: i32) {
         let mut core = self.core();
         match change {
-            FOCUS_GAIN => {
+            FOCUS_GAIN | FOCUS_GRANTED => {
                 self.engine.set_gain(1.0);
-                if core.auto_paused {
+                if core.auto_paused || core.focus_pending {
                     core.auto_paused = false;
-                    self.engine.resume();
+                    core.focus_pending = false;
+                    if self.engine.state().0.is_active() { self.engine.resume(); }
                 }
             }
             FOCUS_LOSS => {
                 core.auto_paused = false;
+                core.focus_pending = false;
                 self.engine.set_gain(1.0);
                 self.engine.pause();
                 self.platform.abandon_focus();
             }
             FOCUS_LOSS_TRANSIENT => {
+                self.engine.set_gain(1.0);
+                if core.focus_pending {
+                    core.focus_pending = false;
+                    core.auto_paused = true;
+                }
                 if matches!(self.engine.state().0, State::Playing | State::Opening)
                     && !self.engine.pause_requested() {
                     core.auto_paused = true;
@@ -400,6 +418,7 @@ impl Controller {
             FOCUS_CAN_DUCK => self.engine.set_gain(DUCK_GAIN),
             FOCUS_DENIED => {
                 core.auto_paused = false;
+                core.focus_pending = false;
                 self.engine.set_gain(1.0);
                 self.engine.pause();
             }
@@ -420,6 +439,10 @@ impl Controller {
             // Never save the old worker's position or advance the new queue entry.
             if !core.current.as_ref().is_some_and(|t| self.engine.session_matches(&t.uri, state)) {
                 return None;
+            }
+            if matches!(state, State::Ended | State::Stopped | State::Failed) {
+                core.focus_pending = false;
+                core.auto_paused = false;
             }
             match state {
                 State::Playing => {
@@ -506,8 +529,11 @@ impl Controller {
         {
             let core = self.core();
             self.push_session(&core, state);
+            // A service restart must not request focus for a manually paused track.
+            if core.focus_pending || (!self.engine.pause_requested() && state != State::Paused) {
+                self.platform.request_focus();
+            }
         }
-        self.platform.request_focus();
         true
     }
 
@@ -620,7 +646,7 @@ impl Controller {
             if state.is_active() {
                 let at = self.position(&core);
                 core.restore_ms = at;
-                core.current.clone().map(|track| (track, at, state == State::Paused || self.engine.pause_requested() || core.auto_paused))
+                core.current.clone().map(|track| (track, at, ((state == State::Paused || self.engine.pause_requested()) && !core.focus_pending) || core.auto_paused))
             } else { None }
         };
         let mut effects = 0;
@@ -706,7 +732,7 @@ impl Controller {
                 self.platform.ui_changed();
                 return 0;
             }
-            (track, at, state == State::Paused || self.engine.pause_requested())
+            (track, at, (state == State::Paused || self.engine.pause_requested()) && !core.focus_pending)
         };
         let effects = self.start_with_pause(track, at, paused);
         self.platform.ui_changed();
@@ -717,15 +743,23 @@ impl Controller {
 
     fn toggle(&self, core: &mut Core) -> Outcome {
         match self.engine.state().0 {
-            State::Playing | State::Opening => {
+            State::Playing | State::Opening if !self.engine.pause_requested() || core.focus_pending => {
+                core.auto_paused = false;
+                core.focus_pending = false;
+                self.engine.pause();
+                Outcome::default()
+            }
+            State::Paused if core.focus_pending => {
+                core.focus_pending = false;
                 core.auto_paused = false;
                 self.engine.pause();
                 Outcome::default()
             }
-            State::Paused => {
+            State::Paused | State::Opening | State::Playing => {
                 core.auto_paused = false;
+                core.focus_pending = self.platform.requires_focus_grant();
                 self.platform.request_focus();
-                self.engine.resume();
+                if !core.focus_pending { self.engine.resume(); }
                 Outcome::default()
             }
             _ => match core.current.clone() {
@@ -754,7 +788,7 @@ impl Controller {
                 core.restore_ms = at;
                 Outcome {
                     start: Some((track, at)),
-                    pause_after: state == State::Paused || self.engine.pause_requested(),
+                    pause_after: (state == State::Paused || self.engine.pause_requested()) && !core.focus_pending,
                     reconfigure: true,
                     ..Outcome::default()
                 }
@@ -863,17 +897,21 @@ impl Controller {
                 return self.failed_start(&track, start_ms, Note::Unavailable);
             }
         };
-        // Clear the previous state before the new worker can report a result.
+        // Start gated on Android; probing is allowed but no PCM is written before focus.
+        let wait_focus = !paused && self.platform.requires_focus_grant();
         {
             let mut core = self.core();
             core.note = Note::None;
             core.auto_paused = false;
+            core.focus_pending = false;
         }
-        if let Err(e) = self.engine.play_at_with_uri(file, start_ms, paused, Some(track.uri.clone())) {
+        self.engine.set_gain(1.0);
+        if let Err(e) = self.engine.play_at_with_uri(file, start_ms, paused || wait_focus, Some(track.uri.clone())) {
             return self.failed_start(&track, start_ms, Note::Error(e.kind));
         }
         {
             let mut core = self.core();
+            core.focus_pending = wait_focus && self.engine.state().0.is_active();
             if let Some(current) = core.current.as_mut() {
                 if current.uri == track.uri { current.duration_ms = track.duration_ms; }
             }
@@ -912,6 +950,7 @@ impl Controller {
             let mut core = self.core();
             core.note = note;
             core.auto_paused = false;
+            core.focus_pending = false;
             if core.current.as_ref().is_some_and(|t| t.uri == track.uri) {
                 core.restore_ms = at;
                 self.save(&core, at);
@@ -1030,6 +1069,8 @@ mod tests {
         capture_supported: std::sync::atomic::AtomicBool,
         capture_enabled: std::sync::atomic::AtomicBool,
         refuse_open: std::sync::atomic::AtomicBool,
+        focus_required: std::sync::atomic::AtomicBool,
+        focus_requests: AtomicUsize,
     }
 
     impl Platform for FakePlatform {
@@ -1057,7 +1098,8 @@ mod tests {
         }
         fn show_session(&self, _state: i32, _title: &str, _artist: &str, _actions: i32) {}
         fn stop_service(&self) {}
-        fn request_focus(&self) {}
+        fn request_focus(&self) { self.focus_requests.fetch_add(1, Ordering::SeqCst); }
+        fn requires_focus_grant(&self) -> bool { self.focus_required.load(Ordering::SeqCst) }
         fn abandon_focus(&self) {}
         fn ui_changed(&self) {}
     }
@@ -1082,7 +1124,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(8));
             Ok(samples.len() / self.channels)
         }
-        fn drain(&mut self, _should_abort: &dyn Fn() -> bool) {}
+        fn drain(&mut self, _should_abort: &dyn Fn() -> bool) -> Result<(), Error> { Ok(()) }
         fn close(&mut self) {}
     }
 
@@ -1096,6 +1138,8 @@ mod tests {
             capture_supported: std::sync::atomic::AtomicBool::new(true),
             capture_enabled: std::sync::atomic::AtomicBool::new(false),
             refuse_open: std::sync::atomic::AtomicBool::new(false),
+            focus_required: std::sync::atomic::AtomicBool::new(false),
+            focus_requests: AtomicUsize::new(0),
         });
         let engine = Engine::new(Arc::new(|_mode| -> Box<dyn Sink> { Box::new(SlowSink { channels: 1 }) }));
         let as_platform: Arc<dyn Platform> = platform.clone();
@@ -1288,6 +1332,31 @@ mod tests {
     }
 
     #[test]
+    fn document_picker_effect_does_not_interrupt_playback_or_rescan() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        assert_eq!(c.click(ID_OPEN_FILE), 0, "only in Music");
+        assert_eq!(c.open_external("content://test/first"), EFFECT_START_SERVICE);
+        wait_for(&c, State::Playing);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        let opens = p.opens.load(Ordering::SeqCst);
+        let queries = p.queries.load(Ordering::SeqCst);
+        assert_eq!(c.click(ID_OPEN_FILE), EFFECT_OPEN_FILE);
+        assert!(c.core().screen == Screen::Library);
+        assert_eq!(c.core().current.as_ref().unwrap().uri, "content://test/first");
+        assert_eq!(c.engine().state().0, State::Playing);
+        assert_eq!(p.opens.load(Ordering::SeqCst), opens);
+        assert_eq!(p.queries.load(Ordering::SeqCst), queries);
+        // A selected document uses the existing external URI playback entry point.
+        assert_eq!(c.open_external("content://test/chosen"), EFFECT_START_SERVICE);
+        assert!(c.core().screen == Screen::Player);
+        assert_eq!(c.core().current.as_ref().unwrap().uri, "content://test/chosen");
+        assert_eq!(p.opens.load(Ordering::SeqCst), opens + 1);
+        c.shutdown();
+    }
+
+    #[test]
     fn library_queries_on_a_worker() {
         let (c, platform) = controller(1_000);
         c.click(ID_MUSIC);
@@ -1413,6 +1482,39 @@ mod tests {
         c.advance();
         assert_eq!(c.core().current.as_ref().unwrap().uri, uri);
         assert_eq!(c.engine.state().0, State::Playing);
+        c.shutdown();
+    }
+
+    #[test]
+    fn initial_and_resumed_playback_wait_for_focus_grant() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        p.focus_required.store(true, Ordering::SeqCst);
+        assert_eq!(c.open_external("content://test/audio"), EFFECT_START_SERVICE);
+        wait_for(&c, State::Paused);
+        assert!(c.core().focus_pending);
+        assert!(c.service_ready());
+        assert!(p.focus_requests.load(Ordering::SeqCst) >= 1);
+        c.on_focus(FOCUS_GRANTED);
+        wait_for(&c, State::Playing);
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        let before = p.focus_requests.load(Ordering::SeqCst);
+        assert!(c.service_ready());
+        assert_eq!(p.focus_requests.load(Ordering::SeqCst), before);
+        c.command(CMD_PLAY);
+        assert!(c.core().focus_pending);
+        assert!(c.engine.pause_requested());
+        c.command(CMD_PLAY);
+        assert!(c.core().focus_pending, "repeated Play must not cancel pending focus");
+        c.on_focus(FOCUS_DENIED);
+        assert!(!c.core().focus_pending);
+        c.on_focus(FOCUS_GAIN);
+        assert!(c.engine.pause_requested());
+        c.command(CMD_PLAY);
+        c.command(CMD_PAUSE);
+        c.on_focus(FOCUS_GRANTED);
+        assert!(c.engine.pause_requested(), "late grant must not undo a manual pause");
         c.shutdown();
     }
 
@@ -1594,6 +1696,13 @@ mod tests {
 
         c.click(ID_EQ_UP1);
         assert!(c.screen().contains("Preset: Custom"));
+
+        for (preset, name) in [(EqPreset::LoFi, "Lo-Fi"), (EqPreset::Punk, "Punk"), (EqPreset::DeepWave, "Deep / Wave")] {
+            c.click(ID_EQ_PRESETS);
+            c.click(ID_ITEM_BASE + preset as i32);
+            assert_eq!(c.engine().eq().get().gains, preset.gains());
+            assert!(c.screen().contains(&format!("Preset: {name}")));
+        }
 
         c.click(ID_EQ_PRESETS);
         c.click(ID_ITEM_BASE + EqPreset::Flat as i32);
