@@ -21,12 +21,13 @@ use crate::ui::{
     self, Lang, Note, Screen, View, ID_BACK, ID_EQ, ID_EQ_DOWN1, ID_EQ_DOWN3, ID_EQ_PRESETS,
     ID_EQ_RESET, ID_EQ_TOGGLE, ID_EQ_UP1, ID_EQ_UP3, ID_ITEM_BASE, ID_LANG, ID_MUSIC, ID_NEXT,
     ID_PLAY_PAUSE, ID_PREV, ID_RED, ID_REFRESH, ID_REPEAT, ID_SHUFFLE, ID_SOUND, EQ_PRESETS, MODES,
-    ID_FOLDERS, ID_CLEAR_SEARCH, ID_STREAMER,
+    ID_FOLDERS, ID_CLEAR_SEARCH, ID_STREAMER, ID_OPEN_FILE,
 };
 
 /// Effects returned to Java: things only an Activity or Service can do.
 pub const EFFECT_START_SERVICE: i32 = 1;
 pub const EFFECT_REQUEST_PERMISSION: i32 = 2;
+pub const EFFECT_OPEN_FILE: i32 = 4;
 
 /// Commands from the system media controls and the notification.
 pub const CMD_PLAY: i32 = 1;
@@ -214,6 +215,7 @@ impl Controller {
                 }
                 ID_REPEAT => core.playlist.cycle_repeat(),
                 ID_MUSIC | ID_REFRESH => out.effects = self.open_library(&mut core, id == ID_REFRESH),
+                ID_OPEN_FILE if core.screen == Screen::Library => out.effects = EFFECT_OPEN_FILE,
                 ID_FOLDERS if core.screen == Screen::Library => {
                     core.folders = !core.folders;
                     core.folder = None;
@@ -321,7 +323,7 @@ impl Controller {
         self.platform.ui_changed();
     }
 
-    /// Android asked BLACK WOOF to open an audio file (ACTION_VIEW).
+    /// Open an audio URI from Android ACTION_VIEW or the in-app document picker.
     pub fn open_external(&self, uri: &str) -> i32 {
         let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
         let title = self.platform.display_name(uri).map(|n| strip_extension(&n)).unwrap_or_default();
@@ -1326,6 +1328,31 @@ mod tests {
         wait_for_library(&c);
         assert_eq!(p.queries.load(Ordering::SeqCst), 1);
         assert_eq!(p.opens.load(Ordering::SeqCst), 0);
+        c.shutdown();
+    }
+
+    #[test]
+    fn document_picker_effect_does_not_interrupt_playback_or_rescan() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        assert_eq!(c.click(ID_OPEN_FILE), 0, "only in Music");
+        assert_eq!(c.open_external("content://test/first"), EFFECT_START_SERVICE);
+        wait_for(&c, State::Playing);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        let opens = p.opens.load(Ordering::SeqCst);
+        let queries = p.queries.load(Ordering::SeqCst);
+        assert_eq!(c.click(ID_OPEN_FILE), EFFECT_OPEN_FILE);
+        assert!(c.core().screen == Screen::Library);
+        assert_eq!(c.core().current.as_ref().unwrap().uri, "content://test/first");
+        assert_eq!(c.engine().state().0, State::Playing);
+        assert_eq!(p.opens.load(Ordering::SeqCst), opens);
+        assert_eq!(p.queries.load(Ordering::SeqCst), queries);
+        // A selected document uses the existing external URI playback entry point.
+        assert_eq!(c.open_external("content://test/chosen"), EFFECT_START_SERVICE);
+        assert!(c.core().screen == Screen::Player);
+        assert_eq!(c.core().current.as_ref().unwrap().uri, "content://test/chosen");
+        assert_eq!(p.opens.load(Ordering::SeqCst), opens + 1);
         c.shutdown();
     }
 

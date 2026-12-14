@@ -4,4 +4,5 @@
     <string name="qs_pause">Пауза</string>
     <string name="qs_no_track">Выберите трек в BLACK WOOF</string>
     <string name="qs_cannot_play">Не удалось начать воспроизведение</string>
+    <string name="open_file_unavailable">Не удалось открыть выбор файлов</string>
 </resources>

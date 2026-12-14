@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class MainActivity extends Activity {
     private static final int REQUEST_AUDIO = 1;
+    private static final int REQUEST_OPEN_FILE = 2;
     private static final int GRAY = 0xFFB0B0B0;
     private static final int RED = 0xFFFF3B30;
 
@@ -161,8 +162,12 @@ public final class MainActivity extends Activity {
         if (intent == null || !Native.LOADED || !Intent.ACTION_VIEW.equals(intent.getAction())) {
             return;
         }
-        Uri uri = intent.getData();
-        if (uri == null || !"content".equals(uri.getScheme())) {
+        openAudioUri(intent.getData());
+    }
+
+    /** Both the picker and ACTION_VIEW use the same Rust playback entry point. */
+    private void openAudioUri(Uri uri) {
+        if (!Native.LOADED || uri == null || !"content".equals(uri.getScheme())) {
             return;
         }
         try {
@@ -171,6 +176,36 @@ public final class MainActivity extends Activity {
             // Not every provider offers a lasting grant; the file may then not reopen later.
         }
         apply(Native.nativeOpenExternal(uri.toString()));
+    }
+
+    /** Android's Storage Access Framework grants read access to the chosen document.
+     * No broad storage permission, copies, or new playback path are needed. */
+    private void chooseAudioFile() {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.setType("*/*");
+        picker.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
+                "audio/*", "application/ogg"
+        });
+        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        // Only locally available documents when the provider honors this flag.
+        picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
+        try {
+            startActivityForResult(picker, REQUEST_OPEN_FILE);
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            android.widget.Toast.makeText(this, R.string.open_file_unavailable,
+                    android.widget.Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_OPEN_FILE && resultCode == RESULT_OK && data != null) {
+            openAudioUri(data.getData());
+        }
+        // Cancellation intentionally leaves the library and current playback untouched.
     }
 
     private void click(int id) {
@@ -186,6 +221,9 @@ public final class MainActivity extends Activity {
         }
         if ((effects & Native.EFFECT_REQUEST_PERMISSION) != 0) {
             requestAudioPermission();
+        }
+        if ((effects & Native.EFFECT_OPEN_FILE) != 0) {
+            chooseAudioFile();
         }
     }
 

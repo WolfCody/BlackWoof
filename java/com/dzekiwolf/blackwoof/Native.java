@@ -24,6 +24,7 @@ final class Native {
     /** Flags returned by nativeClick / nativeCommand / nativeOpenExternal. */
     static final int EFFECT_START_SERVICE = 1;
     static final int EFFECT_REQUEST_PERMISSION = 2;
+    static final int EFFECT_OPEN_FILE = 4;
 
     /** Commands for nativeCommand (src/playback_controller.rs). */
     static final int CMD_PLAY = 1;

@@ -38,6 +38,7 @@ pub const ID_EQ_PRESETS: i32 = 19;
 pub const ID_FOLDERS: i32 = 20;
 pub const ID_CLEAR_SEARCH: i32 = 21;
 pub const ID_STREAMER: i32 = 22;
+pub const ID_OPEN_FILE: i32 = 23;
 /// List row `i` is reported as `ID_ITEM_BASE + i`.
 pub const ID_ITEM_BASE: i32 = 1000;
 
@@ -364,6 +365,7 @@ pub fn render(v: &View) -> String {
         }
         Screen::Library => {
             line(format!("T|{}", pick(lang, "МУЗЫКА", "MUSIC LIBRARY")));
+            line(format!("B|{}|[ {} ]", ID_OPEN_FILE, pick(lang, "ОТКРЫТЬ ФАЙЛ", "OPEN FILE")));
             line(format!("B|{}|[ {}: {} ]", ID_FOLDERS, pick(lang, "ПАПКИ", "FOLDERS"), u8::from(v.folders)));
             line(format!("Q|{}|{}", pick(lang, "ПОИСК", "SEARCH"), clean(v.query)));
             if !v.query.is_empty() {
@@ -531,6 +533,17 @@ mod tests {
                         other => panic!("unknown line type {other:?} in {line:?}"),
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_file_picker_is_visible_only_in_music_in_both_languages() {
+        for (lang, label) in [(Lang::Ru, "ОТКРЫТЬ ФАЙЛ"), (Lang::En, "OPEN FILE")] {
+            let button = format!("B|{}|[ {} ]", ID_OPEN_FILE, label);
+            assert!(render(&view(Screen::Library, lang)).contains(&button));
+            for screen in [Screen::Player, Screen::Sound, Screen::Equalizer, Screen::EqPresets] {
+                assert!(!render(&view(screen, lang)).contains(&button));
             }
         }
     }
