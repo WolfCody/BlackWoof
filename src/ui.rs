@@ -364,8 +364,8 @@ pub fn render(v: &View) -> String {
             line("T|youtube.com/@dzekiwolf".to_string());
         }
         Screen::Library => {
-            line(format!("T|{}", pick(lang, "МУЗЫКА", "MUSIC LIBRARY")));
-            line(format!("B|{}|[ {} ]", ID_OPEN_FILE, pick(lang, "ОТКРЫТЬ ФАЙЛ", "OPEN FILE")));
+            line(format!("A|{}|{}|[ {} ]", pick(lang, "МУЗЫКА", "MUSIC LIBRARY"),
+                ID_OPEN_FILE, pick(lang, "ОТКРЫТЬ ФАЙЛ", "OPEN FILE")));
             line(format!("B|{}|[ {}: {} ]", ID_FOLDERS, pick(lang, "ПАПКИ", "FOLDERS"), u8::from(v.folders)));
             line(format!("Q|{}|{}", pick(lang, "ПОИСК", "SEARCH"), clean(v.query)));
             if !v.query.is_empty() {
@@ -518,6 +518,13 @@ mod tests {
                             assert!(parts.len() >= 3, "{line}");
                             assert!(parts[1].parse::<i32>().is_ok(), "{line}");
                         }
+                        "A" => {
+                            // Static heading followed by a right-aligned action.
+                            assert_eq!(parts.len(), 4, "{line}");
+                            assert!(!parts[1].is_empty());
+                            assert!(parts[2].parse::<i32>().is_ok());
+                            assert!(!parts[3].is_empty());
+                        }
                         "H" => {
                             // id|text pairs after the tag: an even number of fields
                             assert!(parts.len() >= 3 && (parts.len() - 1) % 2 == 0, "{line}");
@@ -539,9 +546,12 @@ mod tests {
 
     #[test]
     fn direct_file_picker_is_visible_only_in_music_in_both_languages() {
-        for (lang, label) in [(Lang::Ru, "ОТКРЫТЬ ФАЙЛ"), (Lang::En, "OPEN FILE")] {
-            let button = format!("B|{}|[ {} ]", ID_OPEN_FILE, label);
-            assert!(render(&view(Screen::Library, lang)).contains(&button));
+        for (lang, heading, label) in [(Lang::Ru, "МУЗЫКА", "ОТКРЫТЬ ФАЙЛ"),
+            (Lang::En, "MUSIC LIBRARY", "OPEN FILE")] {
+            let button = format!("A|{}|{}|[ {} ]", heading, ID_OPEN_FILE, label);
+            let music = render(&view(Screen::Library, lang));
+            assert!(music.lines().any(|line| line == button));
+            assert!(!music.contains(&format!("B|{}|", ID_OPEN_FILE)));
             for screen in [Screen::Player, Screen::Sound, Screen::Equalizer, Screen::EqPresets] {
                 assert!(!render(&view(screen, lang)).contains(&button));
             }

@@ -321,6 +321,22 @@ public final class MainActivity extends Activity {
                 if (parts.length == 3) {
                     host.addView(button(parts[2], id(parts[1]), color));
                 }
+            } else if (line.startsWith("A|")) {
+                // A non-clickable heading and a single action at the right edge.
+                String[] parts = line.split("\\|", 4);
+                if (parts.length == 4) {
+                    LinearLayout row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    TextView heading = label(parts[1], color);
+                    row.addView(heading, new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    TextView action = button(parts[3], id(parts[2]), color);
+                    action.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+                    row.addView(action, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                    host.addView(row);
+                }
             } else if (line.startsWith("H|")) {
                 String[] parts = line.split("\\|");
                 LinearLayout row = new LinearLayout(this);
