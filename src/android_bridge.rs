@@ -241,6 +241,8 @@ impl Platform for AndroidPlatform {
         call_void(Target::Service, "requestFocus");
     }
 
+    fn requires_focus_grant(&self) -> bool { true }
+
     fn abandon_focus(&self) {
         call_void(Target::Service, "abandonFocus");
     }

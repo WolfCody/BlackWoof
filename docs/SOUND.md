@@ -192,3 +192,7 @@ Professional negotiation uses a one-frame placeholder ring until the actual devi
 ### Exact position restore without discarded PCM copies
 
 Both Gaming and Professional decode every skipped packet in sequence, preserving codec state and full-stream verification. Whole discarded packets no longer need conversion/interleaving to f64; only the packet containing the requested position is trimmed and retained. The skipped-sample counter stays u64. No index seeking or sample-rate/precision changes. Tests compare the restored tail against uninterrupted PCM across packet boundaries (including beyond EOF and u64::MAX) and assert correct good/bad FLAC MD5 verdicts even after skipping audio. Seek CPU/time improvement is not yet measured; decoding itself is still necessary.
+
+### Android focus gate
+
+New playback and explicit resume are initially gated until the foreground service reports an audio focus grant. A denial or manual pause clears the pending resume; a later grant must not override a manual pause. Service readiness does not request focus for a manually paused track. Abandoned Java focus listener generations are ignored. This is a playback-control change, not a DSP change. Host tests cover grant, denial, and late grant after pause; Android foreground-service, calls and Bluetooth behavior need physical-device testing.

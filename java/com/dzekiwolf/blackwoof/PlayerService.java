@@ -50,6 +50,7 @@ public final class PlayerService extends Service {
     private MediaSession session;
     private AudioManager audio;
     private AudioFocusRequest focusRequest;
+    private long focusGeneration;
 
     private int state = PlaybackState.STATE_STOPPED;
     private String title = "";
@@ -352,6 +353,7 @@ public final class PlayerService extends Service {
 
     private boolean requestFocusNow() {
         if (focusRequest == null) {
+            final long generation = ++focusGeneration;
             focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setAudioAttributes(new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -360,7 +362,8 @@ public final class PlayerService extends Service {
                     .setOnAudioFocusChangeListener(new AudioManager.OnAudioFocusChangeListener() {
                         @Override
                         public void onAudioFocusChange(int change) {
-                            if (Native.LOADED) {
+                            if (Native.LOADED && instance == PlayerService.this
+                                    && generation == focusGeneration && focusRequest != null) {
                                 Native.nativeFocus(change);
                             }
                         }
@@ -368,15 +371,19 @@ public final class PlayerService extends Service {
                     .build();
         }
         int result = audio.requestAudioFocus(focusRequest);
-        if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED && Native.LOADED) {
-            Native.nativeFocus(Native.FOCUS_DENIED);
+        if (Native.LOADED) {
+            Native.nativeFocus(result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                    ? Native.FOCUS_GRANTED : Native.FOCUS_DENIED);
         }
         return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
     }
 
     private void abandonFocusNow() {
         if (focusRequest != null) {
-            audio.abandonAudioFocusRequest(focusRequest);
+            AudioFocusRequest old = focusRequest;
+            focusRequest = null;
+            ++focusGeneration;
+            audio.abandonAudioFocusRequest(old);
         }
     }
 }

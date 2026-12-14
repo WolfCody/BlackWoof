@@ -45,6 +45,7 @@ final class Native {
 
     /** nativeFocus value for "the audio focus request was refused". */
     static final int FOCUS_DENIED = 100;
+    static final int FOCUS_GRANTED = 101;
 
     private Native() {
     }
