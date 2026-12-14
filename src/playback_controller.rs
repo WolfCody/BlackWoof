@@ -353,8 +353,8 @@ impl Controller {
             let mut core = self.core();
             match cmd {
                 CMD_PLAY => {
-                    if !matches!(self.engine.state().0, State::Playing | State::Opening)
-                        || (self.engine.pause_requested() && !core.focus_pending) {
+                    if !core.focus_pending && (!matches!(self.engine.state().0, State::Playing | State::Opening)
+                        || self.engine.pause_requested()) {
                         out = self.toggle(&mut core);
                     }
                 }
@@ -730,7 +730,7 @@ impl Controller {
                 self.platform.ui_changed();
                 return 0;
             }
-            (track, at, ((state == State::Paused || self.engine.pause_requested()) && !core.focus_pending))
+            (track, at, (state == State::Paused || self.engine.pause_requested()) && !core.focus_pending)
         };
         let effects = self.start_with_pause(track, at, paused);
         self.platform.ui_changed();
@@ -786,7 +786,7 @@ impl Controller {
                 core.restore_ms = at;
                 Outcome {
                     start: Some((track, at)),
-                    pause_after: ((state == State::Paused || self.engine.pause_requested()) && !core.focus_pending),
+                    pause_after: (state == State::Paused || self.engine.pause_requested()) && !core.focus_pending,
                     reconfigure: true,
                     ..Outcome::default()
                 }
@@ -1478,6 +1478,8 @@ mod tests {
         c.command(CMD_PLAY);
         assert!(c.core().focus_pending);
         assert!(c.engine.pause_requested());
+        c.command(CMD_PLAY);
+        assert!(c.core().focus_pending, "repeated Play must not cancel pending focus");
         c.on_focus(FOCUS_DENIED);
         assert!(!c.core().focus_pending);
         c.on_focus(FOCUS_GAIN);
