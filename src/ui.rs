@@ -236,6 +236,7 @@ pub fn preset_name(preset: EqPreset, lang: Lang) -> &'static str {
         (EqPreset::LoFi, Lang::Ru) => "Lo-Fi",
         (EqPreset::Punk, Lang::Ru) => "Панк",
         (EqPreset::DeepWave, Lang::Ru) => "Deep / Wave",
+        (EqPreset::NightDrive, Lang::Ru) => "Night Drive 2.0",
         (EqPreset::Flat, Lang::En) => "Flat",
         (EqPreset::BassBoost, Lang::En) => "Bass boost",
         (EqPreset::Pop, Lang::En) => "Pop",
@@ -249,6 +250,7 @@ pub fn preset_name(preset: EqPreset, lang: Lang) -> &'static str {
         (EqPreset::LoFi, Lang::En) => "Lo-Fi",
         (EqPreset::Punk, Lang::En) => "Punk",
         (EqPreset::DeepWave, Lang::En) => "Deep / Wave",
+        (EqPreset::NightDrive, Lang::En) => "Night Drive 2.0",
     }
 }
 
@@ -619,6 +621,8 @@ mod tests {
         assert_eq!(preset_row_text(11, Some(EqPreset::Punk), Lang::En), "> Punk");
         assert_eq!(preset_row_text(12, Some(EqPreset::DeepWave), Lang::En), "> Deep / Wave");
         assert_eq!(preset_row_text(12, Some(EqPreset::DeepWave), Lang::Ru), "> Deep / Wave");
+        assert_eq!(preset_row_text(13, Some(EqPreset::NightDrive), Lang::Ru), "> Night Drive 2.0");
+        assert_eq!(preset_row_text(13, Some(EqPreset::NightDrive), Lang::En), "> Night Drive 2.0");
         assert_eq!(active_preset_text(EqSettings::FLAT, Lang::En), "Flat");
         assert_eq!(
             active_preset_text(EqSettings { enabled: true, gains: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] }, Lang::En),

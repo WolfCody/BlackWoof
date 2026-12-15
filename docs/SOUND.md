@@ -35,7 +35,7 @@ row to choose it), `[ RESET ]`, `[ BACK ]`. Range is +-12 dB in 1 dB steps. Touc
 switches the equalizer on. `RESET` sets every band to 0 dB and leaves the switch alone.
 
 Built-in profiles: Flat, Bass boost, Pop, Rock, Electronic, Classical, Jazz, Vocal, Acoustic
-Podcast, Lo-Fi, Punk and Deep / Wave. Profiles use restrained gains (within -6..+5 dB),
+Podcast, Lo-Fi, Punk, Deep / Wave and Night Drive 2.0 (14 presets). Night Drive 2.0 is a listening preference for bass-heavy atmospheric house, inspired by the owner's Tvoya Mechta listening setup with JBL Tune 780NC; it is not a measured headphone calibration. Gains (31.5 Hz through 16 kHz): `+1, -3, -1, -1, 0, +1, +2, +3, 0, 0 dB`. The track is not bundled. Profiles use restrained gains (within -6..+5 dB),
 and the existing calculated headroom preamp compensates the estimated peak frequency response.
 It does not guarantee clipping immunity for arbitrary transient or intersample peaks. Selecting a
 profile updates the same live DSP controls used by manual band edits; no restart is needed.

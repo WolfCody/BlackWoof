@@ -64,10 +64,11 @@ pub enum EqPreset {
     LoFi,
     Punk,
     DeepWave,
+    NightDrive,
 }
 
 impl EqPreset {
-    pub const ALL: [EqPreset; 13] = [
+    pub const ALL: [EqPreset; 14] = [
         Self::Flat,
         Self::BassBoost,
         Self::Pop,
@@ -81,6 +82,7 @@ impl EqPreset {
         Self::LoFi,
         Self::Punk,
         Self::DeepWave,
+        Self::NightDrive,
     ];
 
     pub fn from_index(index: usize) -> Option<Self> {
@@ -105,6 +107,8 @@ impl EqPreset {
             Self::Punk => [-2, 1, 2, 1, 0, 2, 4, 3, 1, -1],
             // Wave / Hardwave: sub-bass emphasis, clear low mids, soft treble.
             Self::DeepWave => [5, 4, 1, -2, -1, 0, 1, 0, -2, -3],
+            // Atmospheric house: tame dominant bass, retain sub-bass, lift melodic presence.
+            Self::NightDrive => [1, -3, -1, -1, 0, 1, 2, 3, 0, 0],
         }
     }
 
@@ -645,7 +649,8 @@ mod tests {
 
     #[test]
     fn all_named_presets_stay_within_the_supported_gain_range() {
-        assert_eq!(EqPreset::ALL.len(), 13);
+        assert_eq!(EqPreset::ALL.len(), 14);
+        assert_eq!(EqPreset::NightDrive.gains(), [1, -3, -1, -1, 0, 1, 2, 3, 0, 0]);
         for (index, preset) in EqPreset::ALL.into_iter().enumerate() {
             assert_eq!(preset as usize, index);
             assert_eq!(EqPreset::from_index(index), Some(preset));
@@ -673,6 +678,8 @@ mod tests {
             assert!(response(EqPreset::Punk, 2_000.0, rate) > response(EqPreset::Punk, 31.5, rate));
             assert!(response(EqPreset::DeepWave, 31.5, rate) > response(EqPreset::DeepWave, 250.0, rate));
             assert!(response(EqPreset::DeepWave, 63.0, rate) > response(EqPreset::DeepWave, 8_000.0, rate));
+            assert!(response(EqPreset::NightDrive, 31.5, rate) > response(EqPreset::NightDrive, 63.0, rate));
+            assert!(response(EqPreset::NightDrive, 4_000.0, rate) > response(EqPreset::NightDrive, 63.0, rate));
         }
     }
 
