@@ -45,6 +45,7 @@ public final class MainActivity extends Activity {
     private static final int RED = 0xFFFF3B30;
 
     private static volatile MainActivity current;
+    static boolean isVisible() { return current != null; }
     private static final Handler main = new Handler(Looper.getMainLooper());
     // Only RAM: Android owns the actual grant and remembers a denial. Never poll permissions.
     private static boolean startupPermissionConsidered;
@@ -123,6 +124,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         current = this;
+        PlayerService.visibilityChanged();
         render();
         maybeRequestStartupAudioPermission();
     }
@@ -131,6 +133,7 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         if (current == this) {
             current = null;
+            PlayerService.visibilityChanged();
         }
         uiHandler.removeCallbacks(progressTick);
         dragging = false;

@@ -7,7 +7,7 @@ import java.util.concurrent.TimeUnit;
 /** JNI entry points of libblackwoof.so. All decisions live in Rust; these only carry input. */
 final class Native {
     /** Must match API_VERSION in src/android_bridge.rs. */
-    static final int API_VERSION = 8;
+    static final int API_VERSION = 9;
 
     static final boolean SIGNATURE_OK = Platform.verifyOfficialSigner();
     static final boolean LOADED;
@@ -17,7 +17,7 @@ final class Native {
         if (SIGNATURE_OK) {
             try {
                 System.loadLibrary("blackwoof");
-                ok = true;
+                ok = nativeApiVersion() == API_VERSION;
             } catch (UnsatisfiedLinkError e) {
                 ok = false;
             }
@@ -39,6 +39,7 @@ final class Native {
     static final int CMD_STOP = 6;
     // Read-only command: returns TILE_* instead of EFFECT_*; no audio or scan is started.
     static final int CMD_TILE_STATE = 7;
+    static final int CMD_RELEASE_PAUSED = 8;
     static final int TILE_NO_TRACK = 0;
     static final int TILE_READY = 1;
     static final int TILE_PLAYING = 2;

@@ -38,6 +38,8 @@ pub const CMD_PREVIOUS: i32 = 5;
 pub const CMD_STOP: i32 = 6;
 /// Read-only query for Quick Settings. The result is a TILE_* value, not an effect mask.
 pub const CMD_TILE_STATE: i32 = 7;
+/// One delayed check after a manual background pause. No periodic timer.
+pub const CMD_RELEASE_PAUSED: i32 = 8;
 const TILE_NO_TRACK: i32 = 0;
 const TILE_READY: i32 = 1;
 const TILE_PLAYING: i32 = 2;
@@ -97,6 +99,8 @@ struct Core {
     /// Paused by a short audio focus loss, so it resumes by itself when focus returns.
     auto_paused: bool,
     focus_pending: bool,
+    /// The session controls remain paused after releasing the decoder and device.
+    parked: bool,
     /// The equalizer band the -3/-1/+1/+3 buttons act on.
     eq_sel: usize,
     library_loading: bool,
@@ -142,6 +146,7 @@ impl Controller {
                 note: Note::None,
                 auto_paused: false,
                 focus_pending: false,
+                parked: false,
                 eq_sel: 0,
                 library_loading: false,
                 library_note: Note::None,
@@ -348,11 +353,16 @@ impl Controller {
             return match self.engine.state().0 {
                 State::Playing | State::Opening => TILE_PLAYING,
                 State::Paused => TILE_PAUSED,
+                State::Idle if core.parked => TILE_PAUSED,
                 _ if core.current.is_some() => TILE_READY,
                 _ => TILE_NO_TRACK,
             };
         }
         let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+        if cmd == CMD_RELEASE_PAUSED {
+            self.release_paused();
+            return 0;
+        }
         let mut out = Outcome::default();
         {
             let mut core = self.core();
@@ -374,6 +384,7 @@ impl Controller {
                 CMD_STOP => {
                     core.auto_paused = false;
                     core.focus_pending = false;
+                    core.parked = false;
                     self.engine.stop();
                     // A queued EOF follow-up is now cancelled. No further event will
                     // arrive if the worker had already published its final state.
@@ -391,6 +402,24 @@ impl Controller {
         }
         self.platform.ui_changed();
         effects
+    }
+
+    /// Under the command lock, recheck after the Java grace period. The worker
+    /// must be asleep, and no granted focus event may be about to resume it.
+    fn release_paused(&self) {
+        {
+            let mut core = self.core();
+            if core.auto_paused || core.focus_pending || core.current.is_none()
+                || self.engine.state().0 != State::Paused || !self.engine.pause_requested() {
+                return;
+            }
+            let pos = self.engine.position_ms();
+            core.restore_ms = pos;
+            core.parked = true;
+            self.save(&mut core, pos);
+        }
+        self.engine.close_for_reconfigure();
+        self.platform.abandon_focus();
     }
 
     /// The audio focus changed (or the request was refused). Rust decides what that means.
@@ -531,17 +560,19 @@ impl Controller {
     /// The service started (or restarted): hand it the current picture. False if nothing is
     /// playing, so the service has no reason to run.
     pub fn service_ready(&self) -> bool {
+        let core = self.core();
+        if core.parked {
+            self.push_session(&core, State::Paused);
+            return true;
+        }
         let state = self.engine.state().0;
         if !state.is_active() {
             return false;
         }
-        {
-            let core = self.core();
-            self.push_session(&core, state);
-            // A service restart must not request focus for a manually paused track.
-            if core.focus_pending || (!self.engine.pause_requested() && state != State::Paused) {
-                self.platform.request_focus();
-            }
+        self.push_session(&core, state);
+        // A service restart must not request focus for a manually paused track.
+        if core.focus_pending || (!self.engine.pause_requested() && state != State::Paused) {
+            self.platform.request_focus();
         }
         true
     }
@@ -560,6 +591,7 @@ impl Controller {
             core.library_note = Note::None;
             core.focus_pending = false;
             core.auto_paused = false;
+            core.parked = false;
             core.restore_ms = self.position(&core);
             let pos = core.restore_ms;
             self.save(&mut core, pos);
@@ -906,6 +938,7 @@ impl Controller {
     }
 
     fn start_with_pause(&self, mut track: Track, start_ms: u64, paused: bool) -> i32 {
+        self.core().parked = false;
         if track.duration_ms == 0 { track.duration_ms = self.platform.duration_ms(&track.uri); }
         let Some(file) = self.platform.open_file(&track.uri) else {
             return self.failed_start(&track, start_ms, Note::Unavailable);
@@ -1543,7 +1576,11 @@ mod tests {
         let (c, p) = controller(1_500_000);
         c.open_external("content://test/audio");
         wait_for(&c, State::Playing);
-        std::thread::sleep(Duration::from_millis(35));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while c.engine.position_ms() == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
         c.command(CMD_PAUSE);
         wait_for(&c, State::Paused);
         let pos = c.engine.position_ms();
@@ -1562,6 +1599,41 @@ mod tests {
     }
 
     #[test]
+    fn background_pause_releases_output_and_restores_on_explicit_play() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        c.open_external("content://test/bg");
+        wait_for(&c, State::Playing);
+        c.command(CMD_RELEASE_PAUSED);
+        assert_eq!(c.engine.state().0, State::Playing);
+        c.on_focus(FOCUS_LOSS_TRANSIENT);
+        wait_for(&c, State::Paused);
+        c.command(CMD_RELEASE_PAUSED);
+        assert_eq!(c.engine.state().0, State::Paused, "transient loss must keep its session");
+        c.on_focus(FOCUS_GAIN);
+        wait_for(&c, State::Playing);
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        let pos = c.engine.position_ms();
+        c.command(CMD_RELEASE_PAUSED);
+        assert_eq!(c.engine.state().0, State::Idle);
+        assert_eq!(c.command(CMD_TILE_STATE), TILE_PAUSED);
+        assert!(c.service_ready());
+        assert_eq!(c.core().restore_ms, pos);
+        c.command(CMD_PLAY);
+        wait_for(&c, State::Playing);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 2);
+        assert!(c.engine.position_ms() >= pos);
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        c.command(CMD_RELEASE_PAUSED);
+        c.command(CMD_STOP);
+        assert!(!c.service_ready());
+        assert_eq!(c.command(CMD_TILE_STATE), TILE_READY);
+        c.shutdown();
+    }
+
+    #[test]
     fn initial_and_resumed_playback_wait_for_focus_grant() {
         let _g = lock_fd();
         let (c, p) = controller(1_500_000);
@@ -1569,6 +1641,8 @@ mod tests {
         assert_eq!(c.open_external("content://test/audio"), EFFECT_START_SERVICE);
         wait_for(&c, State::Paused);
         assert!(c.core().focus_pending);
+        c.command(CMD_RELEASE_PAUSED);
+        assert_eq!(c.engine.state().0, State::Paused);
         assert!(c.service_ready());
         assert!(p.focus_requests.load(Ordering::SeqCst) >= 1);
         c.on_focus(FOCUS_GRANTED);

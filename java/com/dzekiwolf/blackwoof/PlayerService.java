@@ -51,6 +51,27 @@ public final class PlayerService extends Service {
         return instance != null;
     }
 
+    // A Handler delay does not wake a sleeping device. Short pauses keep their exact
+    // buffer. Long manual background pauses retain only the controls and resume point.
+    private static final long PAUSE_GRACE_MS = 30_000;
+    private final Runnable releasePaused = () -> Native.control(() -> {
+        if (instance == this && !MainActivity.isVisible()) {
+            Native.nativeCommand(Native.CMD_RELEASE_PAUSED);
+        }
+    });
+
+    static void visibilityChanged() {
+        PlayerService service = instance;
+        if (service != null) service.scheduleRelease();
+    }
+
+    private void scheduleRelease() {
+        handler.removeCallbacks(releasePaused);
+        if (!MainActivity.isVisible() && state == PlaybackState.STATE_PAUSED) {
+            handler.postDelayed(releasePaused, PAUSE_GRACE_MS);
+        }
+    }
+
     private Handler handler;
     private MediaSession session;
     private AudioManager audio;
@@ -275,6 +296,7 @@ public final class PlayerService extends Service {
         boolean tagsChanged = !published || !title.equals(nextTitle) || !artist.equals(nextArtist);
         if (!tagsChanged && state == newState && actions == newActions) return;
         state = newState;
+        scheduleRelease();
         title = nextTitle;
         artist = nextArtist;
         actions = newActions;

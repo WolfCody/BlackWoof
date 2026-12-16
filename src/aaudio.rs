@@ -54,6 +54,7 @@ const CALLBACK_CONTINUE: i32 = 0;
 const USAGE_MEDIA: i32 = 1;
 const CONTENT_TYPE_MUSIC: i32 = 2;
 const STATE_PAUSING: i32 = 5;
+const STATE_PAUSED: i32 = 6;
 const STATE_STOPPING: i32 = 9;
 const STATE_STOPPED: i32 = 10;
 
@@ -104,6 +105,8 @@ extern "C" {
     fn AAudioStream_requestPause(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_requestStop(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_getState(stream: *mut AAudioStream) -> i32;
+    fn AAudioStream_getFramesWritten(stream: *mut AAudioStream) -> i64;
+    fn AAudioStream_getFramesRead(stream: *mut AAudioStream) -> i64;
     fn AAudioStream_waitForStateChange(
         stream: *mut AAudioStream,
         input_state: i32,
@@ -320,10 +323,18 @@ impl Sink for AAudioSink {
             return Err(failed);
         }
         // SAFETY: `stream` is a live stream owned by this sink.
-        if unsafe { AAudioStream_requestPause(self.stream) } != OK {
-            return Err(failed);
+        if !self.started || unsafe { pause_stream(self.stream) } { Ok(()) } else { Err(failed) }
+    }
+
+    fn paused_queued_frames(&self) -> u64 {
+        if self.stream.is_null() || !self.started { return 0; }
+        // Sample once when frozen. Do not query AAudio counters on every write.
+        unsafe {
+            let written = AAudioStream_getFramesWritten(self.stream);
+            let read = AAudioStream_getFramesRead(self.stream);
+            if read < 0 || written < read { return 0; }
+            (written - read) as u64
         }
-        Ok(())
     }
 
     fn write(&mut self, samples: &[f64]) -> Result<usize, Error> {
@@ -537,22 +548,17 @@ impl AAudioDevice {
         }
     }
 
-    /// Pauses a started stream and gives the pause a moment to take effect, so that no data
-    /// callback is running when this returns (bounded wait).
-    ///
-    /// # Safety
-    /// `self.stream` must be a live stream.
-    unsafe fn pause_and_wait(&mut self) -> bool {
-        if AAudioStream_requestPause(self.stream) != OK {
-            return false;
-        }
-        let state = AAudioStream_getState(self.stream);
-        if state == STATE_PAUSING {
-            let mut next: i32 = state;
-            let _ = AAudioStream_waitForStateChange(self.stream, state, &mut next, PAUSE_WAIT_NS);
-        }
-        true
+}
+
+/// A pause request is asynchronous. A timeout or disconnect must not leave a
+/// worker asleep while its output is still active. Called only by the stream owner.
+unsafe fn pause_stream(stream: *mut AAudioStream) -> bool {
+    if AAudioStream_requestPause(stream) != OK { return false; }
+    let mut state = AAudioStream_getState(stream);
+    if state == STATE_PAUSING {
+        let _ = AAudioStream_waitForStateChange(stream, STATE_PAUSING, &mut state, PAUSE_WAIT_NS);
     }
+    state == STATE_PAUSED
 }
 
 impl Device for AAudioDevice {
@@ -690,7 +696,7 @@ impl Device for AAudioDevice {
             return false;
         }
         // SAFETY: `stream` is live and owned here.
-        unsafe { self.pause_and_wait() }
+        unsafe { pause_stream(self.stream) }
     }
 
     fn smooth_stop(&mut self) {
@@ -737,7 +743,7 @@ impl Device for AAudioDevice {
             // SAFETY: `stream` is live and owned here.
             unsafe {
                 if self.started {
-                    let _ = self.pause_and_wait();
+                    let _ = pause_stream(self.stream);
                 }
             }
             self.discard();
