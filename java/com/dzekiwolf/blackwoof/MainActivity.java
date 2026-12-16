@@ -109,7 +109,7 @@ public final class MainActivity extends Activity {
         if (savedInstanceState == null) {
             handleIntent(getIntent());
         }
-        render();
+        // onResume renders the first visible frame.
     }
 
     @Override
@@ -510,7 +510,8 @@ public final class MainActivity extends Activity {
                 uiHandler.removeCallbacks(progressTick);
             }
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                bar.invalidate();
+                // Programmatic updates already invalidate SeekBar through setProgress.
+                if (fromUser) bar.invalidate();
                 // Drag commits only on release; keyboard/accessibility changes are discrete.
                 if (fromUser && !dragging && current == MainActivity.this && Native.LOADED
                         && !progressUri.isEmpty()) seek(progressUri, value);
@@ -534,13 +535,17 @@ public final class MainActivity extends Activity {
             progressUri = "";
             progressBar.setEnabled(false);
             progressBar.setProgress(0);
-            progressTime.setText("--:-- / --:--");
+            if (!TextUtils.equals(progressTime.getText(), "--:-- / --:--")) {
+                progressTime.setText("--:-- / --:--");
+            }
             return;
         }
         progressUri = parts[5];
         progressBar.setEnabled("1".equals(parts[1]));
-        progressBar.setProgress(Math.max(0, id(parts[0])));
-        progressTime.setText(parts[3] + " / " + parts[4]);
+        int value = Math.max(0, id(parts[0]));
+        if (progressBar.getProgress() != value) progressBar.setProgress(value);
+        String time = parts[3] + " / " + parts[4];
+        if (!TextUtils.equals(progressTime.getText(), time)) progressTime.setText(time);
         // One small read per second only on the visible playing screen. No background timer.
         if ("1".equals(parts[2])) uiHandler.postDelayed(progressTick, 1000);
     }

@@ -52,7 +52,14 @@ fn fill_frames(rate: u32) -> usize { (rate as usize * FILL_MS / 1000).max(1) }
 const SCRATCH_FRAMES: usize = 4096;
 /// Input frames per resampler call.
 const RESAMPLE_CHUNK: usize = 1024;
-const POLL: Duration = Duration::from_millis(5);
+// The consumer runs on a real-time thread. Never signal a mutex or syscall from it.
+// Sleep on the producer only, bounded by both the queued audio and control latency.
+const MAX_REFILL_WAIT: Duration = Duration::from_millis(40);
+
+fn refill_wait(frames: usize, rate: u32) -> Duration {
+    Duration::from_micros((frames as u64 * 500_000 / u64::from(rate)).max(1_000))
+        .min(MAX_REFILL_WAIT)
+}
 /// `write` waits this long for room before it reports "no progress" (like a blocking write with
 /// a timeout). The engine counts consecutive no-progress writes to detect a stuck output, so
 /// "no progress" must mean stuck, not merely busy: a large FLAC packet, once converted, takes
@@ -569,6 +576,12 @@ struct Open {
 }
 
 impl Open {
+    fn wait_for_consumer(&self, deadline: Instant) {
+        let frames = self.pipe.level() / self.input.channels as usize;
+        let wait = refill_wait(frames, self.granted.rate);
+        thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
+    }
+
     /// Samples the ring may hold: `FILL_MS` of the device's rate.
     fn target(&self) -> usize {
         fill_frames(self.granted.rate) * self.input.channels as usize
@@ -724,7 +737,7 @@ impl<D: Device> Sink for UltraSink<D> {
             if Instant::now() >= deadline || self.dev.failed() {
                 return Ok(0);
             }
-            thread::sleep(POLL);
+            o.wait_for_consumer(deadline);
         }
         let frames = samples.len() / channels;
         if frames == 0 {
@@ -742,7 +755,7 @@ impl<D: Device> Sink for UltraSink<D> {
                 if Instant::now() >= deadline || self.dev.failed() {
                     return Ok(0);
                 }
-                thread::sleep(POLL);
+                o.wait_for_consumer(deadline);
             },
             Some(resample) => {
                 // The whole chunk is converted at once; what does not fit waits in `pending`
@@ -792,7 +805,7 @@ impl<D: Device> Sink for UltraSink<D> {
             o.flush_pending();
             if o.pending_left() == 0 && o.pipe.level() == 0 { break; }
             if Instant::now() >= deadline { return Err(failed); }
-            thread::sleep(POLL);
+            o.wait_for_consumer(deadline);
         }
         // The device queue is an estimate, not a hardware timestamp.
         let tail_ms = self.dev.buffered_frames() * 1000 / u64::from(o.granted.rate) + 20;
@@ -800,7 +813,8 @@ impl<D: Device> Sink for UltraSink<D> {
         while Instant::now() < tail_deadline {
             if should_abort() { return Ok(()); }
             if self.dev.failed() { return Err(failed); }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(tail_deadline.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(20)));
         }
         if should_abort() { return Ok(()); }
         if self.dev.failed() { return Err(failed); }
@@ -1884,6 +1898,15 @@ mod tests {
         assert!(before.elapsed() >= Duration::from_millis(40), "a full ring is waited on, not spun on");
         // the unplayed audio is reported, so the saved position does not run ahead
         assert_eq!(sink.queued_frames(), target_frames as u64 + 480);
+    }
+
+    #[test]
+    fn producer_wait_scales_with_pcm_reserve_and_bounds_control_latency() {
+        for rate in [8_000, 44_100, 48_000, 96_000, 384_000] {
+            assert_eq!(refill_wait(fill_frames(rate), rate), Duration::from_millis(40));
+            assert_eq!(refill_wait(rate as usize / 50, rate), Duration::from_millis(10));
+            assert_eq!(refill_wait(0, rate), Duration::from_millis(1));
+        }
     }
 
     #[test]

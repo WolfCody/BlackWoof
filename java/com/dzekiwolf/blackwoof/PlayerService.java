@@ -61,6 +61,7 @@ public final class PlayerService extends Service {
     private String title = "";
     private String artist = "";
     private int actions = BIT_PLAY_PAUSE;
+    private boolean published;
 
     // ---- calls from Rust (any thread); each one hops to the main thread ----------------
 
@@ -269,19 +270,21 @@ public final class PlayerService extends Service {
     }
 
     private void apply(int newState, String newTitle, String newArtist, int newActions) {
+        String nextTitle = newTitle == null ? "" : newTitle;
+        String nextArtist = newArtist == null ? "" : newArtist;
+        boolean tagsChanged = !published || !title.equals(nextTitle) || !artist.equals(nextArtist);
+        if (!tagsChanged && state == newState && actions == newActions) return;
         state = newState;
-        title = newTitle == null ? "" : newTitle;
-        artist = newArtist == null ? "" : newArtist;
+        title = nextTitle;
+        artist = nextArtist;
         actions = newActions;
 
-        MediaMetadata.Builder metadata = new MediaMetadata.Builder();
-        if (!title.isEmpty()) {
-            metadata.putString(MediaMetadata.METADATA_KEY_TITLE, title);
+        if (tagsChanged) {
+            MediaMetadata.Builder metadata = new MediaMetadata.Builder();
+            if (!title.isEmpty()) metadata.putString(MediaMetadata.METADATA_KEY_TITLE, title);
+            if (!artist.isEmpty()) metadata.putString(MediaMetadata.METADATA_KEY_ARTIST, artist);
+            session.setMetadata(metadata.build());
         }
-        if (!artist.isEmpty()) {
-            metadata.putString(MediaMetadata.METADATA_KEY_ARTIST, artist);
-        }
-        session.setMetadata(metadata.build());
 
         long mask = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
                 | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP;
@@ -298,6 +301,7 @@ public final class PlayerService extends Service {
                 .build());
 
         getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, buildNotification());
+        published = true;
     }
 
     private boolean enterForeground() {
@@ -344,6 +348,7 @@ public final class PlayerService extends Service {
                 .setContentTitle(title.isEmpty() ? "BLACK WOOF" : title)
                 .setContentText(artist)
                 .setOngoing(playing)
+                .setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_TRANSPORT)
                 .setContentIntent(open);
 

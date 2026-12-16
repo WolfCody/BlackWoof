@@ -5,7 +5,7 @@
 //! Locking rule: the `core` lock is never held while `Engine::play_at` runs (it joins the
 //! previous playback thread, which may be waiting for this very lock inside the observer).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::audio_engine::{Engine, State};
@@ -108,6 +108,7 @@ struct Core {
     query: String,
     visible: Vec<LibraryRow>,
     saved_settings: Settings,
+    saved_last: Option<Last>,
     metadata_dirty_uri: Option<String>,
 }
 
@@ -151,6 +152,7 @@ impl Controller {
                 query: String::new(),
                 visible: Vec::new(),
                 saved_settings: Settings::default(),
+                saved_last: None,
                 metadata_dirty_uri: None,
             }));
         let metadata_core = Arc::clone(&core);
@@ -182,6 +184,7 @@ impl Controller {
         }
         let dir = PathBuf::from(dir);
         if let Some(last) = storage::load(&dir) {
+            core.saved_last = Some(last.clone());
             core.current = Some(Track { uri: last.uri, title: last.title, artist: last.artist, ..Track::default() });
             core.restore_ms = last.position_ms;
         }
@@ -454,19 +457,19 @@ impl Controller {
                 State::Playing => {
                     if core.metadata_dirty_uri.as_deref().is_some_and(|uri|
                         core.current.as_ref().is_some_and(|t| t.uri == uri)) {
-                        self.save(&core, self.engine.position_ms());
+                        self.save(&mut core, self.engine.position_ms());
                         core.metadata_dirty_uri = None;
                     }
                     self.push_session(&core, state);
                 }
                 State::Paused => {
                     let pos = self.engine.position_ms();
-                    self.save(&core, pos);
+                    self.save(&mut core, pos);
                     self.push_session(&core, state);
                 }
                 State::Ended => {
                     core.restore_ms = 0;
-                    self.save(&core, 0);
+                    self.save(&mut core, 0);
                     let same = match (&core.current, core.playlist.current()) {
                         (Some(a), Some(b)) => a.uri == b.uri,
                         _ => false,
@@ -481,7 +484,7 @@ impl Controller {
                 State::Stopped => {
                     let pos = self.engine.position_ms();
                     core.restore_ms = pos;
-                    self.save(&core, pos);
+                    self.save(&mut core, pos);
                     self.platform.stop_service();
                     self.platform.abandon_focus();
                 }
@@ -545,9 +548,9 @@ impl Controller {
 
     /// Clean close: remember where we are.
     pub fn save_now(&self) {
-        let core = self.core();
+        let mut core = self.core();
         let pos = self.position(&core);
-        self.save(&core, pos);
+        self.save(&mut core, pos);
     }
 
     pub fn shutdown(&self) {
@@ -558,7 +561,8 @@ impl Controller {
             core.focus_pending = false;
             core.auto_paused = false;
             core.restore_ms = self.position(&core);
-            self.save(&core, core.restore_ms);
+            let pos = core.restore_ms;
+            self.save(&mut core, pos);
         }
         // Do not hold core: a worker may be reporting tags or its last state.
         self.engine.shutdown();
@@ -742,7 +746,7 @@ impl Controller {
             let state = self.engine.state().0;
             if !state.is_active() {
                 core.restore_ms = at;
-                self.save(&core, at);
+                self.save(&mut core, at);
                 drop(core);
                 self.platform.ui_changed();
                 return 0;
@@ -926,7 +930,7 @@ impl Controller {
             }
             if core.current.as_ref().is_some_and(|t| t.uri == track.uri) {
                 core.restore_ms = start_ms;
-                self.save(&core, start_ms);
+                self.save(&mut core, start_ms);
                 core.metadata_dirty_uri = None;
             }
         }
@@ -962,7 +966,7 @@ impl Controller {
             core.focus_pending = false;
             if core.current.as_ref().is_some_and(|t| t.uri == track.uri) {
                 core.restore_ms = at;
-                self.save(&core, at);
+                self.save(&mut core, at);
             }
         }
         self.platform.stop_service();
@@ -1006,22 +1010,22 @@ impl Controller {
         }
     }
 
-    fn save(&self, core: &Core, position_ms: u64) {
+    fn save(&self, core: &mut Core, position_ms: u64) {
         let (Some(dir), Some(track)) = (core.dir.as_deref(), core.current.as_ref()) else {
             return;
         };
-        write_last(dir, track, position_ms);
+        // Opening, focus gating and Paused can publish exactly the same position.
+        // Skip the rename and fsync only after a successful write (or load).
+        if core.saved_last.as_ref().is_some_and(|last|
+            last.position_ms == position_ms && last.uri == track.uri
+                && last.title == track.title && last.artist == track.artist) {
+            return;
+        }
+        let last = Last {
+            uri: track.uri.clone(), position_ms, title: track.title.clone(), artist: track.artist.clone(),
+        };
+        if storage::save(dir, &last).is_ok() { core.saved_last = Some(last); }
     }
-}
-
-fn write_last(dir: &Path, track: &Track, position_ms: u64) {
-    let last = Last {
-        uri: track.uri.clone(),
-        position_ms,
-        title: track.title.clone(),
-        artist: track.artist.clone(),
-    };
-    let _ = storage::save(dir, &last);
 }
 
 /// `id<TAB>title<TAB>artist<TAB>folder<TAB>duration_ms` (older three-field rows accepted).
@@ -1506,6 +1510,31 @@ mod tests {
         c.advance();
         assert_eq!(p.opens.load(Ordering::SeqCst), 1);
         c.shutdown();
+    }
+
+    #[test]
+    fn saved_position_cache_skips_duplicates_and_retries_failed_writes() {
+        let _g = lock_fd();
+        let (c, _) = controller(1_000);
+        let dir = std::env::temp_dir().join(format!("bw-write-{}", std::process::id()));
+        let mut core = c.core();
+        core.dir = Some(dir.clone());
+        core.current = Some(Track { uri: "content://local".into(), ..Track::default() });
+        c.save(&mut core, 73);
+        assert!(core.saved_last.is_none());
+        std::fs::create_dir_all(&dir).unwrap();
+        c.save(&mut core, 73);
+        assert_eq!(storage::load(&dir).unwrap().position_ms, 73);
+        let before = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        // Hold the original file open so its inode cannot be reused by a rename.
+        use std::os::unix::fs::MetadataExt;
+        let snapshot = File::open(&before).unwrap();
+        c.save(&mut core, 73);
+        assert_eq!(snapshot.metadata().unwrap().ino(), std::fs::metadata(&before).unwrap().ino());
+        core.current.as_mut().unwrap().title = "Updated".into();
+        c.save(&mut core, 73);
+        assert_eq!(storage::load(&dir).unwrap().title, "Updated");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
