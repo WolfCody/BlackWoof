@@ -376,6 +376,13 @@ impl Equalizer {
         }
     }
 
+    /// Use direct float output only when both the current response and any live
+    /// crossfade are finished. A change arriving mid-chunk applies to the next one.
+    pub(crate) fn bypassed(&mut self) -> bool {
+        self.refresh();
+        self.remaining == 0 && self.current.active.is_empty()
+    }
+
     /// First settings are applied exactly. Live changes crossfade for 40 ms across
     /// chunk boundaries; rapid edits coalesce until the running fade finishes.
     pub fn process(&mut self, samples: &mut [f64]) {

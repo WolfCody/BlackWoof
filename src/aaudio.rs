@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::os::raw::{c_char, c_int};
 
-use crate::audio_engine::{f64_to_i16, Sink};
+use crate::audio_engine::{f32_to_i16, f64_to_i16, Sink};
 use crate::decoder::StreamInfo;
 use crate::error::{Error, ErrorKind};
 use crate::ultra::{Device, EdgeSignal, Feeder, Granted, OutFormat, Pipe, Request};
@@ -177,6 +177,7 @@ unsafe fn capture_granted(stream: *mut AAudioStream, get: Option<GetCapture>) ->
 pub struct AAudioSink {
     stream: *mut AAudioStream,
     channels: usize,
+    max_write_frames: usize,
     /// `requestStart` succeeded and the stream has not been stopped since.
     started: bool,
     /// The stream takes 16-bit integers (the fallback); `write` converts into `pcm`.
@@ -193,11 +194,34 @@ impl AAudioSink {
         AAudioSink {
             stream: ptr::null_mut(),
             channels: 0,
+            max_write_frames: 0,
             started: false,
             int16: false,
             pcm: Vec::new(),
             float_pcm: Vec::new(),
             prepared: 0,
+        }
+    }
+
+    /// `data` must cover the requested whole frames in this stream's format.
+    unsafe fn submit(&mut self, data: *const c_void, frames: usize) -> Result<usize, Error> {
+        let frames = frames.min(self.max_write_frames) as i32;
+        if frames == 0 { return Ok(0); }
+        if !self.started {
+            // AAudio requires timeout 0 for pre-start writes. Queue real audio
+            // before the device runs. Routes that refuse priming use normal writes.
+            let primed = AAudioStream_write(self.stream, data, frames, 0);
+            if AAudioStream_requestStart(self.stream) != OK {
+                return Err(Error::new(ErrorKind::OutputControl));
+            }
+            self.started = true;
+            if primed > 0 { return Ok(primed as usize); }
+        }
+        let written = AAudioStream_write(self.stream, data, frames, WRITE_TIMEOUT_NS);
+        if written < 0 {
+            Err(Error::new(ErrorKind::OutputWrite))
+        } else {
+            Ok(written as usize)
         }
     }
 }
@@ -271,6 +295,8 @@ impl Sink for AAudioSink {
         self.stream = stream;
         self.int16 = actual == FORMAT_PCM_I16;
         self.channels = info.channels as usize;
+        // Bound a legacy blocking write even for 8 kHz input or giant FLAC blocks.
+        self.max_write_frames = (info.sample_rate as usize / 10).max(1);
         self.started = false;
         Ok(())
     }
@@ -281,10 +307,10 @@ impl Sink for AAudioSink {
             return Err(failed);
         }
         // SAFETY: `stream` is a live stream owned by this sink.
-        if unsafe { AAudioStream_requestStart(self.stream) } != OK {
+        // Only resume here. A newly opened stream is primed by submit().
+        if self.started && unsafe { AAudioStream_requestStart(self.stream) } != OK {
             return Err(failed);
         }
-        self.started = true;
         Ok(())
     }
 
@@ -307,13 +333,36 @@ impl Sink for AAudioSink {
 
     fn begin_chunk(&mut self) { self.prepared = 0; }
 
+    fn accepts_f32(&self) -> bool { !self.int16 }
+
+    fn write_f32_chunk(&mut self, samples: &[f32], offset: usize) -> Result<usize, Error> {
+        if self.stream.is_null() || self.channels == 0 || offset > samples.len()
+            || !offset.is_multiple_of(self.channels) {
+            return Err(Error::new(ErrorKind::OutputWrite));
+        }
+        let frames = (samples.len() - offset) / self.channels;
+        let data = if self.int16 {
+            // A route may reopen in I16 halfway through a prepared float chunk.
+            if self.prepared != samples.len() {
+                self.pcm.clear();
+                self.pcm.extend(samples.iter().copied().map(f32_to_i16));
+                self.prepared = samples.len();
+            }
+            self.pcm[offset..].as_ptr().cast()
+        } else {
+            samples[offset..].as_ptr().cast()
+        };
+        // SAFETY: only the selected buffer is read and it lives through submit.
+        unsafe { self.submit(data, frames) }
+    }
+
     fn write_chunk(&mut self, samples: &[f64], offset: usize) -> Result<usize, Error> {
         if self.stream.is_null() || self.channels == 0 || offset > samples.len()
-            || offset % self.channels != 0
+            || !offset.is_multiple_of(self.channels)
         {
             return Err(Error::new(ErrorKind::OutputWrite));
         }
-        let frames = ((samples.len() - offset) / self.channels).min(i32::MAX as usize) as i32;
+        let frames = (samples.len() - offset) / self.channels;
         if frames == 0 {
             return Ok(0);
         }
@@ -337,12 +386,7 @@ impl Sink for AAudioSink {
         };
         // SAFETY: `data` points at `frames * channels` values in the format the stream was
         // opened with (f32 from `float_pcm`, or i16 from `pcm`); both outlive the call.
-        let written = unsafe { AAudioStream_write(self.stream, data, frames, WRITE_TIMEOUT_NS) };
-        if written < 0 {
-            Err(Error::new(ErrorKind::OutputWrite))
-        } else {
-            Ok(written as usize)
-        }
+        unsafe { self.submit(data, frames) }
     }
 
     fn drain(&mut self, should_abort: &dyn Fn() -> bool) -> Result<(), Error> {
