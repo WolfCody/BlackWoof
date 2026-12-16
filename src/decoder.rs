@@ -25,7 +25,7 @@ use crate::error::{Error, ErrorKind};
 
 /// About 6 seconds of MP3 frames; enough to cross a damaged region, finite on garbage.
 const MAX_CONSECUTIVE_ERRORS: u32 = 256;
-const MIN_RATE: u32 = 8_000;
+pub(crate) const MIN_RATE: u32 = 8_000;
 /// 384 kHz covers every hi-res FLAC in the wild (88.2/96/176.4/192 and the rare 352.8/384).
 pub const MAX_RATE: u32 = 384_000;
 /// Stage 2 supports mono and stereo; anything else is reported as `Unsupported`.
