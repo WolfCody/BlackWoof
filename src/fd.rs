@@ -29,7 +29,11 @@ pub fn is_open(fd: i32) -> bool {
 
 /// Takes ownership of `fd`. On `Ok` the returned `File` is the only owner and closes the
 /// descriptor when dropped. On `Err` nothing was taken and nothing is closed.
-pub fn take_fd(fd: i32) -> Result<File, Error> {
+///
+/// # Safety
+/// An open descriptor must be exclusively transferred by its owner. A successful
+/// F_GETFD check alone cannot establish ownership.
+pub unsafe fn take_fd(fd: i32) -> Result<File, Error> {
     if !is_open(fd) {
         return Err(Error::new(ErrorKind::InvalidFd));
     }
@@ -47,8 +51,8 @@ mod tests {
     #[test]
     fn rejects_invalid_descriptors() {
         let _g = lock_fd();
-        assert_eq!(take_fd(-1).unwrap_err().kind, ErrorKind::InvalidFd);
-        assert_eq!(take_fd(1_000_000).unwrap_err().kind, ErrorKind::InvalidFd);
+        assert_eq!(unsafe { take_fd(-1) }.unwrap_err().kind, ErrorKind::InvalidFd);
+        assert_eq!(unsafe { take_fd(1_000_000) }.unwrap_err().kind, ErrorKind::InvalidFd);
     }
 
     #[test]
@@ -56,7 +60,7 @@ mod tests {
         let _g = lock_fd();
         let raw = open_temp(b"x").into_raw_fd();
         assert!(is_open(raw));
-        let file = take_fd(raw).expect("valid descriptor");
+        let file = unsafe { take_fd(raw) }.expect("valid descriptor");
         assert!(is_open(raw));
         drop(file);
         assert!(!is_open(raw), "descriptor must be closed when the File is dropped");

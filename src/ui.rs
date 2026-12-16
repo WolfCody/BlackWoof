@@ -529,7 +529,7 @@ mod tests {
                         }
                         "H" => {
                             // id|text pairs after the tag: an even number of fields
-                            assert!(parts.len() >= 3 && (parts.len() - 1) % 2 == 0, "{line}");
+                            assert!(parts.len() >= 3 && (parts.len() - 1).is_multiple_of(2), "{line}");
                             for pair in parts[1..].chunks(2) {
                                 assert!(pair[0].parse::<i32>().is_ok(), "{line}");
                                 assert!(!pair[1].is_empty(), "{line}");

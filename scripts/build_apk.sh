@@ -4,6 +4,7 @@
 #
 # Needs: ANDROID_HOME, ANDROID_NDK_HOME, Rust with the aarch64-linux-android target, JDK 17+.
 # Optional:
+#   AUDIT_APK=1      disposable side-by-side build with a separate package and data
 #   REPEAT_CHECK=1   build the native library and the dex twice in this run and compare their
 #                    SHA-256 (intra-run repeatability of those two files; the APK itself is
 #                    NOT compared, so this is not a proof of full APK reproducibility)
@@ -38,7 +39,7 @@ export TZ=UTC
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 315532800)}"
 export SOURCE_DATE_EPOCH
 
-for tool in "$BT/aapt2" "$BT/d8" "$BT/zipalign" "$BT/apksigner" "$ANDROID_JAR" \
+for tool in "$BT/aapt2" "$BT/d8" "$BT/zipalign" "$BT/apksigner" "$BT/core-lambda-stubs.jar" "$ANDROID_JAR" \
             "$TOOLCHAIN/bin/aarch64-linux-android${MIN_SDK}-clang"; do
   [ -e "$tool" ] || { echo "ERROR: missing $tool"; exit 1; }
 done
@@ -72,9 +73,10 @@ build_dex() {
   mkdir -p "$dir/classes" "$dir/dex"
   local sources classes
   sources="$(find "$ROOT/java" "$OUT/generated" -name '*.java' | LC_ALL=C sort)"
+  # javac needs the SDK's lambda bootstrap declarations. Only d8's output is packaged.
   # shellcheck disable=SC2086
   javac -source 8 -target 8 -Xlint:-options -encoding UTF-8 \
-        -bootclasspath "$ANDROID_JAR" -d "$dir/classes" $sources
+        -bootclasspath "$BT/core-lambda-stubs.jar:$ANDROID_JAR" -d "$dir/classes" $sources
   classes="$(find "$dir/classes" -name '*.class' | LC_ALL=C sort)"
   # shellcheck disable=SC2086
   "$BT/d8" --release --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output "$dir/dex" $classes
@@ -83,6 +85,13 @@ build_dex() {
 RELEASE_SIGNING="${RELEASE_SIGNING:-0}"
 RELEASE_UNSIGNED="${RELEASE_UNSIGNED:-0}"
 export RELEASE_SIGNING
+if [ "${AUDIT_APK:-0}" = 1 ]; then
+  if [ "$RELEASE_SIGNING:$RELEASE_UNSIGNED" != 0:0 ] || [ -n "${KEYSTORE_B64:-}" ]; then
+    echo "ERROR: the isolated audit build only accepts a disposable signer." >&2
+    exit 1
+  fi
+  APK_NAME=BlackWoof-audit
+fi
 case "$RELEASE_SIGNING:$RELEASE_UNSIGNED" in
   0:0|1:0|1:1) ;;
   *) echo "ERROR: invalid release mode" >&2; exit 1 ;;
@@ -107,8 +116,16 @@ echo "== resources -> R.java"
 # "-0 arsc": resources.arsc stays uncompressed (required for apps targeting Android 11+).
 "$BT/aapt2" compile --dir "$ROOT/res" -o "$OUT/res.zip"
 mkdir -p "$OUT/generated"
+manifest="$ROOT/android/AndroidManifest.xml"
+variant=()
+if [ "${AUDIT_APK:-0}" = 1 ]; then
+  # Preserve the Java namespace and JNI class names. Only the application ID changes.
+  sed 's/android:label="BLACK WOOF"/android:label="BLACK WOOF TEST"/' "$manifest" > "$OUT/AndroidManifest.xml"
+  manifest="$OUT/AndroidManifest.xml"
+  variant=(--rename-manifest-package com.dzekiwolf.blackwoof.audit)
+fi
 "$BT/aapt2" link -o "$OUT/base.apk" --java "$OUT/generated" \
-  --manifest "$ROOT/android/AndroidManifest.xml" -I "$ANDROID_JAR" "$OUT/res.zip" -0 arsc \
+  --manifest "$manifest" "${variant[@]}" -I "$ANDROID_JAR" "$OUT/res.zip" -0 arsc \
   --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 

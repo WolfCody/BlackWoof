@@ -1,5 +1,5 @@
 //! Symphonia-based decoder. It takes ownership of the open file (so the descriptor is
-//! closed when the decoder is dropped, whatever the path) and produces interleaved f64 PCM.
+//! closed when the decoder is dropped, whatever the path) and produces interleaved PCM.
 //!
 //! Why f64: binary64 has 53 bits of significand precision, enough to represent every signed
 //! 32-bit integer PCM value exactly after normalization by a power of two. The decoder does not
@@ -11,6 +11,7 @@
 use std::fs::File;
 use std::io::ErrorKind as IoKind;
 
+use symphonia::core::audio::{conv::ConvertibleSample, sample::Sample, Audio, AudioBuffer, GenericAudioBufferRef};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::common::Limit;
@@ -25,7 +26,7 @@ use crate::error::{Error, ErrorKind};
 
 /// About 6 seconds of MP3 frames; enough to cross a damaged region, finite on garbage.
 const MAX_CONSECUTIVE_ERRORS: u32 = 256;
-const MIN_RATE: u32 = 8_000;
+pub(crate) const MIN_RATE: u32 = 8_000;
 /// 384 kHz covers every hi-res FLAC in the wild (88.2/96/176.4/192 and the rare 352.8/384).
 pub const MAX_RATE: u32 = 384_000;
 /// Stage 2 supports mono and stereo; anything else is reported as `Unsupported`.
@@ -72,10 +73,51 @@ impl TrackTags {
 }
 
 enum Step {
-    /// `scratch` holds one packet of interleaved samples.
+    /// One packet was delivered or discarded.
     Samples,
     /// The stream is over.
     End,
+}
+
+trait Pcm: ConvertibleSample {
+    fn clean_float(self) -> Self;
+}
+
+impl Pcm for f32 {
+    fn clean_float(self) -> Self { if self.is_finite() { self } else { 0.0 } }
+}
+
+impl Pcm for f64 {
+    fn clean_float(self) -> Self {
+        // Exclude invalid float files before a single NaN poisons a filter's history.
+        if self.abs() <= f32::MAX as f64 { self } else { 0.0 }
+    }
+}
+
+// The layout was checked before dispatch. Fuse conversion, optional float cleanup
+// and interleaving. Vec::extend initializes the output once, without a zeroing pass.
+fn append_planes<S: Sample, T>(buf: &AudioBuffer<S>, out: &mut Vec<T>, convert: impl Fn(S) -> T) {
+    let Some(left) = buf.plane(0) else { return; };
+    if let Some(right) = buf.plane(1) {
+        out.extend(left.iter().zip(right).flat_map(|(&l, &r)| [convert(l), convert(r)]));
+    } else {
+        out.extend(left.iter().copied().map(convert));
+    }
+}
+
+fn append_pcm<T: Pcm>(buf: GenericAudioBufferRef<'_>, out: &mut Vec<T>) {
+    use GenericAudioBufferRef::*;
+    match buf {
+        F32(b) => append_planes(b, out, |s| T::from_sample(s).clean_float()),
+        F64(b) => append_planes(b, out, |s| T::from_sample(s).clean_float()),
+        S16(b) => append_planes(b, out, T::from_sample),
+        S32(b) => append_planes(b, out, T::from_sample),
+        _ => {
+            let start = out.len();
+            out.resize(start + buf.samples_interleaved(), T::MID);
+            buf.copy_to_slice_interleaved(&mut out[start..]);
+        }
+    }
 }
 
 pub struct Decoder {
@@ -83,7 +125,7 @@ pub struct Decoder {
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
     info: StreamInfo,
-    /// Last decoded packet (interleaved).
+    /// Probe and partial seek packets only. Steady playback goes directly to the output chunk.
     scratch: Vec<f64>,
     /// `scratch` holds a packet nobody has taken yet (the one decoded by `open`).
     scratch_ready: bool,
@@ -110,7 +152,9 @@ impl Decoder {
         // Cover art is never wanted. The metadata log lives as long as the format reader, so
         // without a limit a picture would stay in memory for the whole track. A limit of one
         // byte makes the readers skip every picture instead of loading it.
-        let meta_opts = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(1));
+        let meta_opts = MetadataOptions::default()
+            .limit_visual_bytes(Limit::Maximum(1))
+            .limit_tag_bytes(Limit::Maximum(64 * 1024));
         let format = get_probe()
             .probe(&Hint::new(), mss, FormatOptions::default(), meta_opts)
             .map_err(|e| match e {
@@ -203,18 +247,27 @@ impl Decoder {
     /// received samples in this call). `Err`: fatal error (`out` keeps what was decoded
     /// before it, and the caller should play that first).
     pub fn read(&mut self, out: &mut Vec<f64>, target_frames: usize) -> Result<bool, Error> {
+        self.read_pcm(out, target_frames)
+    }
+
+    /// Gaming only, when no DSP is required and the stream already accepts float.
+    pub(crate) fn read_f32(&mut self, out: &mut Vec<f32>, target_frames: usize) -> Result<bool, Error> {
+        self.read_pcm(out, target_frames)
+    }
+
+    fn read_pcm<T: Pcm>(&mut self, out: &mut Vec<T>, target_frames: usize) -> Result<bool, Error> {
         let target = target_frames.saturating_mul(self.info.channels as usize);
         let start = out.len();
         if self.scratch_ready {
-            out.extend_from_slice(&self.scratch);
+            out.extend(self.scratch.iter().copied().map(T::from_sample));
             self.scratch_ready = false;
         }
         if self.ended {
             return Ok(false);
         }
         while out.len() - start < target {
-            match self.step()? {
-                Step::Samples => out.extend_from_slice(&self.scratch),
+            match self.step_into(&mut 0, Some(out))? {
+                Step::Samples => {}
                 Step::End => {
                     self.ended = true;
                     return Ok(false);
@@ -276,6 +329,11 @@ impl Decoder {
     // Whole discarded packets still go through the codec and format checks.
     // On a partial packet, leave conversion and trimming to the original code.
     fn step_discarding(&mut self, discard: &mut u64) -> Result<Step, Error> {
+        self.scratch.clear();
+        self.step_into::<f64>(discard, None)
+    }
+
+    fn step_into<T: Pcm>(&mut self, discard: &mut u64, out: Option<&mut Vec<T>>) -> Result<Step, Error> {
         let mut failures: u32 = 0;
         loop {
             let packet = match self.format.next_packet() {
@@ -307,11 +365,18 @@ impl Decoder {
             match self.decoder.decode(&packet) {
                 Ok(buf) => {
                     if buf.frames() == 0 {
+                        failures += 1;
+                        if failures > MAX_CONSECUTIVE_ERRORS {
+                            return Err(Error::new(ErrorKind::Corrupt));
+                        }
                         continue;
                     }
                     let spec = buf.spec();
                     let rate = spec.rate();
                     let channels = spec.channels().count() as u32;
+                    if buf.num_planes() != channels as usize {
+                        return Err(Error::new(ErrorKind::Corrupt));
+                    }
                     if self.info.sample_rate == 0 {
                         let rate_ok = (MIN_RATE..=MAX_RATE).contains(&rate);
                         if !rate_ok || channels == 0 || channels > MAX_CHANNELS {
@@ -326,7 +391,6 @@ impl Decoder {
                         // The format changed in the middle of the stream: end the track.
                         return Ok(Step::End);
                     }
-                    self.scratch.clear();
                     if *discard != 0 {
                         let samples = (buf.frames() as u64).saturating_mul(u64::from(channels));
                         if samples <= *discard {
@@ -334,7 +398,10 @@ impl Decoder {
                             return Ok(Step::Samples);
                         }
                     }
-                    buf.copy_to_vec_interleaved(&mut self.scratch);
+                    match out {
+                        Some(dest) => append_pcm(buf, dest),
+                        None => append_pcm(buf, &mut self.scratch),
+                    }
                     return Ok(Step::Samples);
                 }
                 Err(SymError::DecodeError(_)) | Err(SymError::ResetRequired) => {
@@ -391,6 +458,58 @@ mod tests {
             let want = pcm_value(bits, (i / channels) as u32, (i % channels) as u16);
             assert_eq!(*s * scale, f64::from(want), "sample {i}: not bit-exact");
         }
+    }
+
+    #[test]
+    fn float_bypass_matches_final_cast_even_when_switching_precision_between_packets() {
+        let _g = lock_fd();
+        for bits in [16, 24, 32] {
+            let bytes = flac_verbatim_bytes(96_000, 2, bits, 30_000);
+            let mut dec = Decoder::open(open_temp(&bytes)).unwrap();
+            let mut reference = Decoder::open(open_temp(&bytes)).unwrap();
+            dec.skip_frames(1_237).unwrap();
+            reference.skip_frames(1_237).unwrap();
+            let mut use_float = true;
+            loop {
+                let mut expected = Vec::new();
+                let more = reference.read(&mut expected, 4_096).unwrap();
+                if use_float {
+                    let mut out = vec![0.25f32];
+                    assert_eq!(dec.read_f32(&mut out, 4_096).unwrap(), more);
+                    assert_eq!(out[0], 0.25);
+                    assert!(out[1..].iter().copied().eq(expected.iter().map(|&v| v as f32)));
+                } else {
+                    let mut out = Vec::new();
+                    assert_eq!(dec.read(&mut out, 4_096).unwrap(), more);
+                    assert_eq!(out, expected);
+                }
+                if !more { break; }
+                use_float = !use_float;
+            }
+        }
+    }
+
+    #[test]
+    fn float_wav_nonfinite_samples_cannot_poison_dsp_or_output() {
+        let _g = lock_fd();
+        // One 32-bit mono frame occupies the same space as a stereo 16-bit frame.
+        let mut bytes = wav_bytes(48_000, 2, 8_000);
+        bytes[20..22].copy_from_slice(&3u16.to_le_bytes());
+        bytes[22..24].copy_from_slice(&1u16.to_le_bytes());
+        bytes[34..36].copy_from_slice(&32u16.to_le_bytes());
+        for (i, slot) in bytes[44..].chunks_exact_mut(4).enumerate() {
+            let v = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.125][i % 4];
+            slot.copy_from_slice(&v.to_le_bytes());
+        }
+        let mut dec = Decoder::open(open_temp(&bytes)).unwrap();
+        let (wide, error) = drain(&mut dec);
+        assert!(error.is_none());
+        let mut dec = Decoder::open(open_temp(&bytes)).unwrap();
+        let mut lite = Vec::new();
+        while dec.read_f32(&mut lite, 4096).unwrap() {}
+        assert_eq!(wide.len(), 8_000);
+        assert!(wide.chunks_exact(4).all(|v| v == [0.0, 0.0, 0.0, -0.125]));
+        assert!(lite.into_iter().map(f64::from).eq(wide));
     }
 
     #[test]
@@ -558,7 +677,7 @@ mod tests {
         let scale = f64::from(1u32 << 23);
         for (i, s) in samples.iter().enumerate() {
             let want = pcm_value(24, 5_000 + (i / 2) as u32, (i % 2) as u16);
-            assert_eq!(f64::from(*s) * scale, f64::from(want), "sample {i}");
+            assert_eq!((*s) * scale, f64::from(want), "sample {i}");
         }
     }
 
@@ -721,6 +840,11 @@ mod tests {
             assert_eq!(dec.info().channels, channels, "{name}: channels");
             let (samples, err) = drain(&mut dec);
             assert!(err.is_none(), "{name}: decode error {err:?}");
+            let mut lite = Decoder::open(File::open(&path).unwrap()).unwrap();
+            let mut float = Vec::new();
+            while lite.read_f32(&mut float, 4096).unwrap() {}
+            assert!(float.into_iter().eq(samples.iter().map(|&v| v as f32)),
+                "{name}: direct float output differs from final f64 cast");
             assert!(samples.iter().all(|s| s.is_finite()), "{name}: non-finite PCM");
             assert!(samples.iter().any(|s| s.abs() > 0.001), "{name}: silent decode");
             let frames = samples.len() / channels as usize;
@@ -822,11 +946,17 @@ mod tests {
             let (samples, err) = drain(&mut dec);
             assert!(err.is_none(), "{name}: decode error {err:?}");
             assert_eq!(samples.len() * 4, reference.len(), "{name}: length differs");
+            let mut lite = Decoder::open(File::open(&path).unwrap()).unwrap();
+            let mut float = Vec::new();
+            while lite.read_f32(&mut float, 4096).unwrap() {}
+            assert_eq!(float.len(), samples.len(), "{name}: float length differs");
             for (i, (s, r)) in samples.iter().zip(reference.chunks_exact(4)).enumerate() {
                 let want = i32::from_le_bytes([r[0], r[1], r[2], r[3]]);
                 // Exact: a power-of-two scaling of a value that fits in the mantissa.
-                let got = f64::from(*s) * 2_147_483_648.0;
+                let got = (*s) * 2_147_483_648.0;
                 assert_eq!(got, f64::from(want), "{name}: sample {i} differs");
+                let rounded = (f64::from(want) / 2_147_483_648.0) as f32;
+                assert_eq!(float[i], rounded, "{name}: float sample {i} differs");
             }
             checked += 1;
         }

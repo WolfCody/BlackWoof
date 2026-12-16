@@ -8,16 +8,20 @@ import android.os.Looper;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
 import android.widget.Toast;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** A system-owned quick settings button. No timer, library scan or playback on binding. */
 public final class PlaybackTile extends TileService {
     private static volatile PlaybackTile listening;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean refreshQueued = new AtomicBoolean();
+    private int lastState = -1;
 
     @Override
     public void onStartListening() {
         super.onStartListening();
         listening = this;
+        lastState = -1;
         Platform.init(this);
         if (Native.LOADED) {
             Native.nativeInit(getFilesDir().getAbsolutePath());
@@ -31,6 +35,7 @@ public final class PlaybackTile extends TileService {
             listening = null;
         }
         handler.removeCallbacksAndMessages(null);
+        refreshQueued.set(false);
         super.onStopListening();
     }
 
@@ -46,10 +51,11 @@ public final class PlaybackTile extends TileService {
     /** JNI may be on the playback thread. Never call back synchronously. */
     static void playbackChanged() {
         final PlaybackTile tile = listening;
-        if (tile != null) {
+        if (tile != null && tile.refreshQueued.compareAndSet(false, true)) {
             tile.handler.post(new Runnable() {
                 @Override
                 public void run() {
+                    tile.refreshQueued.set(false);
                     if (listening == tile) {
                         tile.refresh();
                     }
@@ -65,6 +71,7 @@ public final class PlaybackTile extends TileService {
         }
         int state = Native.LOADED
                 ? Native.nativeCommand(Native.CMD_TILE_STATE) : Native.TILE_NO_TRACK;
+        if (state == lastState) return;
         tile.setState(!Native.LOADED ? Tile.STATE_UNAVAILABLE
                 : state == Native.TILE_PLAYING ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         if (Build.VERSION.SDK_INT >= 29) {
@@ -72,6 +79,7 @@ public final class PlaybackTile extends TileService {
                     : state == Native.TILE_NO_TRACK ? R.string.qs_no_track : R.string.qs_play));
         }
         tile.updateTile();
+        lastState = state;
     }
 
     @Override

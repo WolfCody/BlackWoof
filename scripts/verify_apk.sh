@@ -43,6 +43,12 @@ ok "permissions: foreground service + local audio read; no INTERNET"
 BADGING="$("$BT/aapt2" dump badging "$APK")"
 grep -E "^(package|minSdkVersion|targetSdkVersion|native-code|application-label):" <<<"$BADGING" || true
 EXPECTED_PACKAGE="com.dzekiwolf.blackwoof"
+if [ "${AUDIT_APK:-0}" = 1 ]; then
+  [ "${RELEASE_SIGNING:-0}" = 0 ] || fail "audit package cannot be a release"
+  EXPECTED_PACKAGE="$EXPECTED_PACKAGE.audit"
+  grep -q "^launchable-activity: name='com.dzekiwolf.blackwoof.MainActivity'" <<<"$BADGING" \
+    || fail "isolated build lost its original Java activity"
+fi
 grep -Eq "^package: name='${EXPECTED_PACKAGE//./\\.}'( |\$)" <<<"$BADGING" \
   || fail "package name is not $EXPECTED_PACKAGE"
 ok "package name is $EXPECTED_PACKAGE"

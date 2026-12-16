@@ -93,12 +93,14 @@ final class Platform {
      * One query, made only when the user opens the list or presses refresh: id, title and
      * artist, folder and duration, one track per line, tab separated. Null if the query failed.
      */
-    static String queryTracks() {
+    // The JNI library worker closes this cursor on every exit, including decode errors.
+    static Cursor queryTracks() {
         Context context = app;
         if (context == null) {
             return null;
         }
-        try (Cursor cursor = context.getContentResolver().query(
+        try {
+            return context.getContentResolver().query(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                     new String[] {
                             MediaStore.Audio.Media._ID,
@@ -108,12 +110,17 @@ final class Platform {
                             MediaStore.Audio.Media.DURATION },
                     MediaStore.Audio.Media.IS_MUSIC + " != 0",
                     null,
-                    MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC")) {
-            if (cursor == null) {
-                return null;
-            }
+                    MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC");
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Complete rows only. An empty batch ends the cursor, null aborts the refresh. */
+    static String readTracks(Cursor cursor) {
+        try {
             StringBuilder out = new StringBuilder();
-            while (cursor.moveToNext()) {
+            while (out.length() < 65536 && cursor.moveToNext()) {
                 out.append(cursor.getLong(0)).append('\t')
                         .append(clean(cursor.getString(1))).append('\t')
                         .append(clean(cursor.getString(2))).append('\t')
@@ -151,19 +158,13 @@ final class Platform {
         if (context == null) {
             return null;
         }
-        Cursor cursor = null;
-        try {
-            cursor = context.getContentResolver().query(
-                    Uri.parse(uri), new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null);
+        try (Cursor cursor = context.getContentResolver().query(
+                    Uri.parse(uri), new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
-                return cursor.getString(0);
+                return clean(cursor.getString(0));
             }
         } catch (Exception e) {
             // the name simply stays unknown
-        } finally {
-            if (cursor != null) {
-                cursor.close();
-            }
         }
         return null;
     }

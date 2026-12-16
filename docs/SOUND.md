@@ -45,15 +45,18 @@ bit-exact bypass. Profiles are restored via their EQ settings; the separate 20-b
 ## Signal path
 
 ```
-Gaming:        file -> Symphonia -> f64 -> [equalizer] -> [ducking]
-                    -> f32 (or I16 fallback) -> AAudio shared, POWER_SAVING, file's rate
+Gaming:        file -> Symphonia -> f32 directly when DSP is bypassed and float is granted
+                    or Symphonia -> f64 -> [equalizer] -> [ducking] -> f32 or I16
+                    -> AAudio shared, POWER_SAVING, file's rate
 Professional:  file -> Symphonia (+ MD5 check) -> f64 -> [equalizer] -> [ducking]
                     -> [rubato, only if the device's rate differs]
                     -> ring (about 0.5 s) -> data callback -> AAudio exclusive, granted PCM format
 ```
 
-Gaming reuses the converted chunk across partial AAudio writes; the expected CPU saving is not yet measured. Nothing else is in the path: no dither, no limiter, no resampling in Gaming mode, no
-volume change unless the system ducks.
+Gaming reuses the converted chunk across partial AAudio writes. The worker tries a
+nonblocking pre-start write of real PCM and bounds each submission to 100 ms of audio.
+EQ transitions and gain ramps finish in f64 before switching back to direct float output.
+See [the audio audit](AUDIO_AUDIT.md) for host timing and the remaining device tests.
 
 ### Bit exactness
 
@@ -96,14 +99,18 @@ What is checked automatically (`cargo test --lib`):
    requires I24 or I32; a 32-bit source requires I32. F32 carries at most 24 significant bits,
    so it cannot preserve a 32-bit source bit for bit.
 2. Otherwise the device's own rate: an exclusive stream if there is one, else shared. If its
-   rate differs from the file's, rubato resamples (windowed sinc, 256 taps, BlackmanHarris2,
-   cubic interpolation over 256 sub-positions, f64 inside). The resampler is not created when
+   rate differs from the file's, rubato resamples in f64 with a BlackmanHarris2 window
+   and 256–2048 taps scaled for downsampling. A rational ratio uses the exact sinc phase
+   grid when it fits 256 phases and 196,608 coefficients. Nearest selects a sinc kernel.
+   Larger phase grids use cubic interpolation. The resampler is not created when
    the rates match. Measured in the tests: distortion and noise below -110 dB on a 1 kHz tone,
    20 kHz tone level within 0.05 dB, a 30 kHz tone is removed rather than folded.
 3. Android answers "exclusive" with a shared stream when it cannot do better, so exclusivity
    is judged on what was granted, not on what was asked.
 
-The callback (`ultra::Feeder::fill_raw`) only moves samples from the ring into AAudio's
+The producer waits for up to half the queued duration, clamped to 1–40 ms and bounded
+by the write deadline. An underrun resets the short fade-in for the next real samples.
+The callback (`ultra::Feeder::fill_or_silence`) moves samples from the ring into AAudio's
 buffer and writes silence when the ring is empty. It does not allocate, lock, call into
 Java or log; a panic inside it is caught and costs one buffer of silence. A broken stream
 (device unplugged) raises a flag from AAudio's error callback; the engine sees it on its next

@@ -34,6 +34,12 @@ pub struct Playlist {
     rng: u64,
 }
 
+impl Default for Playlist {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Playlist {
     pub fn new() -> Playlist {
         let nanos = SystemTime::now()
@@ -53,6 +59,10 @@ impl Playlist {
 
     pub fn len(&self) -> usize {
         self.tracks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
     }
 
     pub fn track(&self, index: usize) -> Option<&Track> {

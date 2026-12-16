@@ -11,7 +11,7 @@
 //! * `negotiate`: try the source rate and exclusive mode first. Bit-perfect transport also
 //!   requires enough output precision; otherwise resampling or a narrower format is playback,
 //!   not bit-perfect.
-//! * `Resample`: rubato's windowed-sinc resampler (256 taps, BlackmanHarris2, f64), used only
+//! * `Resample`: rubato's windowed-sinc resampler (adaptive BlackmanHarris2, f64), used only
 //!   when the device's rate differs from the file's.
 //! * `UltraSink`: the `Sink` that joins them over a `Device` (the Android stream, or a fake one
 //!   in the tests).
@@ -37,7 +37,7 @@ use rubato::{
 };
 
 use crate::audio_engine::{f64_to_i16, Sink};
-use crate::decoder::{StreamInfo, MAX_RATE};
+use crate::decoder::{StreamInfo, MAX_RATE, MIN_RATE};
 use crate::error::{Error, ErrorKind};
 
 /// How far ahead of the speaker the engine decodes, in milliseconds.
@@ -52,7 +52,14 @@ fn fill_frames(rate: u32) -> usize { (rate as usize * FILL_MS / 1000).max(1) }
 const SCRATCH_FRAMES: usize = 4096;
 /// Input frames per resampler call.
 const RESAMPLE_CHUNK: usize = 1024;
-const POLL: Duration = Duration::from_millis(5);
+// The consumer runs on a real-time thread. Never signal a mutex or syscall from it.
+// Sleep on the producer only, bounded by both the queued audio and control latency.
+const MAX_REFILL_WAIT: Duration = Duration::from_millis(40);
+
+fn refill_wait(frames: usize, rate: u32) -> Duration {
+    Duration::from_micros((frames as u64 * 500_000 / u64::from(rate)).max(1_000))
+        .min(MAX_REFILL_WAIT)
+}
 /// `write` waits this long for room before it reports "no progress" (like a blocking write with
 /// a timeout). The engine counts consecutive no-progress writes to detect a stuck output, so
 /// "no progress" must mean stuck, not merely busy: a large FLAC packet, once converted, takes
@@ -229,7 +236,12 @@ impl Feeder {
     fn pull(&mut self, n: usize) {
         let got = self.consumer.pop_partial_slice(&mut self.scratch[..n]).0.len();
         self.scratch[got..n].fill(0.0);
-        if let Some(edge) = &mut self.edge { edge.apply(&mut self.scratch[..n], self.channels); }
+        if let Some(edge) = &mut self.edge {
+            edge.apply(&mut self.scratch[..got], self.channels);
+            // Recover from a real underrun as from startup. Padding with zeroes
+            // must never consume the fade before the next real PCM frame.
+            if got < n { edge.position = 0; }
+        }
     }
 
     /// Calls `emit(offset, samples)` for consecutive pieces covering `total` samples.
@@ -285,6 +297,17 @@ impl Feeder {
         }
         let samples = out.len() / 3;
         self.pieces(samples, |at, src| to_i24(&mut out[at * 3..(at + src.len()) * 3], src));
+    }
+
+    /// # Safety
+    /// Same buffer contract as `fill_raw`. Never leave stale PCM after a callback panic.
+    pub unsafe fn fill_or_silence(&mut self, out: *mut c_void, frames: usize) {
+        let bytes = frames * self.channels * self.format.bytes();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.fill_raw(out, frames);
+        })).is_err() {
+            std::ptr::write_bytes(out.cast::<u8>(), 0, bytes);
+        }
     }
 
     /// The audio callback body.
@@ -383,7 +406,7 @@ pub fn negotiate<D: Device + ?Sized>(input: StreamInfo, device: &mut D) -> Optio
     let channels = input.channels as usize;
     for (rate, exclusive) in [(Some(input.sample_rate), true), (None, true), (None, false)] {
         let valid = |g: Granted| {
-            g.rate > 0 && g.rate <= MAX_RATE
+            (MIN_RATE..=MAX_RATE).contains(&g.rate)
                 && (!exclusive || g.exclusive)
                 && rate.is_none_or(|r| r == g.rate)
         };
@@ -420,8 +443,33 @@ pub fn negotiate<D: Device + ?Sized>(input: StreamInfo, device: &mut D) -> Optio
 
 // ---- resampling --------------------------------------------------------------------------
 
-/// Sample-rate conversion by rubato's windowed sinc (256 taps, BlackmanHarris2, cubic
-/// interpolation of 256 sub-positions, f64 inside). Streaming: feed chunks of any size with
+/// Preserve transition width in Hz as the decimation ratio increases. The automatic
+/// cutoff must use the filter length expressed at the *lower* rate. Rubato applies
+/// the rate ratio itself. Keep the kernel and phase table bounded for unusual rates.
+fn sinc_parameters(rate_in: u32, rate_out: u32) -> SincInterpolationParameters {
+    let (mut a, mut b) = (rate_in, rate_out);
+    while b != 0 { (a, b) = (b, a % b); }
+    let phases = (rate_out / a) as usize;
+    let ratio = (rate_in as f64 / rate_out as f64).max(1.0);
+    // 44.1 kHz needs a narrower transition between 20 kHz and Nyquist than 48 kHz.
+    let base = if rate_out >= 48_000 { 160.0 } else { 240.0 };
+    let taps = ((base * ratio).ceil() as usize).next_multiple_of(8).clamp(256, 2048);
+    let effective = (taps as f64 / ratio).floor() as usize;
+    let window = WindowFunction::BlackmanHarris2;
+    let cutoff = rubato::calculate_cutoff::<f32>(effective, window);
+    let params = SincInterpolationParameters::new(taps, window).f_cutoff(cutoff);
+    // For a fixed rational rate, every output position falls exactly on one of
+    // these polyphase sinc kernels (e.g. 160 phases at 44.1 -> 48, one at 192 -> 48).
+    // Nearest selects the kernel, never a nearest PCM sample.
+    if phases <= 256 && taps * phases <= 196_608 {
+        params.oversampling_factor(phases).interpolation(SincInterpolationType::Nearest)
+    } else {
+        let factor = (196_608 / taps).min(256);
+        params.oversampling_factor(factor).interpolation(SincInterpolationType::Cubic)
+    }
+}
+
+/// Sample-rate conversion in f64. Streaming: feed chunks of any size with
 /// `process`, finish with `flush`. The filter's delay is removed, so the output starts and ends
 /// where the input does.
 pub struct Resample {
@@ -445,10 +493,12 @@ fn internal() -> Error {
 
 impl Resample {
     pub fn new(rate_in: u32, rate_out: u32, channels: usize) -> Result<Resample, Error> {
+        if !(MIN_RATE..=MAX_RATE).contains(&rate_in) || !(MIN_RATE..=MAX_RATE).contains(&rate_out)
+            || !(1..=2).contains(&channels) {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
         let ratio = f64::from(rate_out) / f64::from(rate_in);
-        let parameters = SincInterpolationParameters::new(256, WindowFunction::BlackmanHarris2)
-            .oversampling_factor(256)
-            .interpolation(SincInterpolationType::Cubic);
+        let parameters = sinc_parameters(rate_in, rate_out);
         let inner = Async::<f64>::new_sinc(
             ratio,
             1.0,
@@ -475,7 +525,7 @@ impl Resample {
 
     /// Converts `input` (interleaved, whole frames) and appends the result to `out`.
     pub fn process(&mut self, input: &[f64], out: &mut Vec<f64>) -> Result<(), Error> {
-        if input.len() % self.channels != 0 {
+        if !input.len().is_multiple_of(self.channels) {
             return Err(internal());
         }
         self.total_in += (input.len() / self.channels) as u64;
@@ -499,7 +549,8 @@ impl Resample {
     /// of frames the whole input is worth.
     pub fn flush(&mut self, out: &mut Vec<f64>) -> Result<(), Error> {
         // Whole frames the input is worth, rounded up: exact integer arithmetic.
-        let expected = (self.total_in * self.rate_out).div_ceil(self.rate_in);
+        let expected = self.total_in.checked_mul(self.rate_out).ok_or_else(internal)?
+            .div_ceil(self.rate_in);
         let mut rounds = 0;
         while self.total_out < expected && rounds < 64 {
             let need = RESAMPLE_CHUNK * self.channels;
@@ -558,6 +609,12 @@ struct Open {
 }
 
 impl Open {
+    fn wait_for_consumer(&self, deadline: Instant) {
+        let frames = self.pipe.level() / self.input.channels as usize;
+        let wait = refill_wait(frames, self.granted.rate);
+        thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
+    }
+
     /// Samples the ring may hold: `FILL_MS` of the device's rate.
     fn target(&self) -> usize {
         fill_frames(self.granted.rate) * self.input.channels as usize
@@ -629,7 +686,7 @@ impl<D: Device> Sink for UltraSink<D> {
     fn open(&mut self, info: StreamInfo) -> Result<(), Error> {
         self.close();
         let channels = info.channels as usize;
-        if !(1..=2).contains(&channels) || info.sample_rate == 0 || info.sample_rate > MAX_RATE {
+        if !(1..=2).contains(&channels) || !(MIN_RATE..=MAX_RATE).contains(&info.sample_rate) {
             return Err(Error::new(ErrorKind::OutputOpen));
         }
         // AAudio needs a stable callback object during negotiation, but no PCM is
@@ -713,7 +770,7 @@ impl<D: Device> Sink for UltraSink<D> {
             if Instant::now() >= deadline || self.dev.failed() {
                 return Ok(0);
             }
-            thread::sleep(POLL);
+            o.wait_for_consumer(deadline);
         }
         let frames = samples.len() / channels;
         if frames == 0 {
@@ -731,7 +788,7 @@ impl<D: Device> Sink for UltraSink<D> {
                 if Instant::now() >= deadline || self.dev.failed() {
                     return Ok(0);
                 }
-                thread::sleep(POLL);
+                o.wait_for_consumer(deadline);
             },
             Some(resample) => {
                 // The whole chunk is converted at once; what does not fit waits in `pending`
@@ -751,7 +808,9 @@ impl<D: Device> Sink for UltraSink<D> {
         let samples = (o.pipe.level() + o.pending_left()) as u64;
         let device_frames = samples / u64::from(o.input.channels) + self.dev.buffered_frames();
         // In frames of the input stream (the resampler changes the count).
-        device_frames * u64::from(o.input.sample_rate) / u64::from(o.granted.rate)
+        let in_filter = o.resample.as_ref().map_or(0, |r|
+            r.total_in.saturating_sub(r.total_out.saturating_mul(r.rate_in) / r.rate_out));
+        device_frames * u64::from(o.input.sample_rate) / u64::from(o.granted.rate) + in_filter
     }
 
     fn drain(&mut self, should_abort: &dyn Fn() -> bool) -> Result<(), Error> {
@@ -781,7 +840,7 @@ impl<D: Device> Sink for UltraSink<D> {
             o.flush_pending();
             if o.pending_left() == 0 && o.pipe.level() == 0 { break; }
             if Instant::now() >= deadline { return Err(failed); }
-            thread::sleep(POLL);
+            o.wait_for_consumer(deadline);
         }
         // The device queue is an estimate, not a hardware timestamp.
         let tail_ms = self.dev.buffered_frames() * 1000 / u64::from(o.granted.rate) + 20;
@@ -789,7 +848,8 @@ impl<D: Device> Sink for UltraSink<D> {
         while Instant::now() < tail_deadline {
             if should_abort() { return Ok(()); }
             if self.dev.failed() { return Err(failed); }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(tail_deadline.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(20)));
         }
         if should_abort() { return Ok(()); }
         if self.dev.failed() { return Err(failed); }
@@ -850,7 +910,7 @@ mod tests {
 
     #[test]
     fn signed_32_bit_pcm_roundtrips_through_i32_without_losing_low_bits() {
-        let values = [i32::MIN, i32::MAX, -1, 0, 1, 0x1234_5678, -0x1234_567];
+        let values = [i32::MIN, i32::MAX, -1, 0, 1, 0x1234_5678, -0x0123_4567];
         let normalized: Vec<f64> = values.iter().map(|&v| f64::from(v) / 2_147_483_648.0).collect();
         let mut restored = vec![0i32; values.len()];
         to_i32(&mut restored, &normalized);
@@ -899,6 +959,22 @@ mod tests {
         assert_eq!(&out[6..], &[0.0; 4]);
         // an odd number of samples is never pushed: whole frames only
         assert_eq!(pipe.push(&[0.5, 0.5, 0.5], 200), 2);
+    }
+
+    #[test]
+    fn callback_reenters_the_ramp_after_an_underrun() {
+        let (mut pipe, mut feeder) = ring(32, 1);
+        feeder.configure(OutFormat::F32, 1);
+        feeder.enable_edges(1_000);
+        pipe.push(&[0.5; 8], 32);
+        let mut out = [0.0; 12];
+        feeder.fill_f32(&mut out);
+        assert_eq!(out[7], 0.5);
+        assert_eq!(&out[8..], &[0.0; 4]);
+        feeder.fill_f32(&mut out);
+        pipe.push(&[0.5; 12], 32);
+        feeder.fill_f32(&mut out);
+        assert_eq!(&out[..6], &[0.0, 0.1, 0.2, 0.3, 0.4, 0.5]);
     }
 
     #[test]
@@ -1006,15 +1082,15 @@ mod tests {
                 }
                 OutFormat::I32 => {
                     let got: Vec<f64> = raw[..n * 8].chunks_exact(4).map(|b| f64::from(i32::from_ne_bytes([b[0], b[1], b[2], b[3]])) / 2_147_483_648.0).collect();
-                    assert!(got.iter().zip(&data).all(|(g, d)| *g == f64::from(*d)));
+                    assert!(got.iter().zip(&data).all(|(g, d)| *g == *d));
                 }
                 OutFormat::I24 => {
                     let got: Vec<f64> = raw[..n * 6].chunks_exact(3).map(|b| f64::from(i32::from_le_bytes([b[0], b[1], b[2], if b[2] & 0x80 != 0 { 0xFF } else { 0 }])) / 8_388_608.0).collect();
-                    assert!(got.iter().zip(&data).all(|(g, d)| *g == f64::from(*d)));
+                    assert!(got.iter().zip(&data).all(|(g, d)| *g == *d));
                 }
                 OutFormat::I16 => {
                     let got: Vec<f64> = raw[..n * 4].chunks_exact(2).map(|b| f64::from(i16::from_ne_bytes([b[0], b[1]])) / 32_768.0).collect();
-                    assert!(got.iter().zip(&data).all(|(g, d)| *g == f64::from(*d)));
+                    assert!(got.iter().zip(&data).all(|(g, d)| *g == *d));
                 }
             }
         }
@@ -1162,7 +1238,7 @@ mod tests {
             self.attempts.push(*request);
             let exclusive_ok = request.exclusive
                 && !self.refuse_exclusive
-                && request.rate.map_or(true, |r| self.exclusive_rates.contains(&r))
+                && request.rate.is_none_or(|r| self.exclusive_rates.contains(&r))
                 && match request.format {
                     Some(OutFormat::I32) => self.int32_ok,
                     Some(f) => !self.strict_exclusive || f == self.native_format,
@@ -1481,7 +1557,7 @@ mod tests {
         (0..frames)
             .flat_map(|n| {
                 let v = 0.5 * (2.0 * PI * freq * n as f64 / rate).sin();
-                std::iter::repeat(v).take(channels)
+                std::iter::repeat_n(v, channels)
             })
             .collect()
     }
@@ -1639,7 +1715,68 @@ mod tests {
         r.process(&input, &mut out).unwrap();
         r.flush(&mut out).unwrap();
         let peak = out[2 * 2_000..out.len() - 2 * 2_000].iter().fold(0.0f64, |m, v| m.max(v.abs()));
-        assert!(peak < 0.0001, "alias at {:.1} dB", 20.0 * f64::from(peak).log10());
+        assert!(peak < 0.0001, "alias at {:.1} dB", 20.0 * peak.log10());
+    }
+
+    #[test]
+    fn hi_res_downsampling_preserves_treble_and_rejects_nearby_aliases() {
+        for (rin, rout) in [(96_000, 48_000), (192_000, 48_000), (384_000, 48_000),
+                            (192_000, 44_100), (384_000, 44_100)] {
+            for hz in [20_000.0, 25_000.0] {
+                let input = sine(hz, rin as f64, rin as usize / 8, 1);
+                let mut r = Resample::new(rin, rout, 1).unwrap();
+                let mut out = Vec::new();
+                for part in input.chunks(713) { r.process(part, &mut out).unwrap(); }
+                r.flush(&mut out).unwrap();
+                assert_eq!(out.len(), (rout as usize).div_ceil(8));
+                if hz == 20_000.0 {
+                    let (amplitude, residual) = fit_sine(&out, 1, hz, rout as f64, 800);
+                    let level = 20.0 * (amplitude / 0.5).log10();
+                    assert!(level.abs() < 0.05, "{rin}->{rout}: {level} dB at 20 kHz");
+                    assert!(residual < -105.0, "{rin}->{rout}: {residual} dB residual");
+                } else {
+                    // Measure the whole stop-band output, including anything folded in-band.
+                    let peak = out[800..out.len()-800].iter().fold(0.0f64, |p, x| p.max(x.abs()));
+                    assert!(peak < 0.5e-6, "{rin}->{rout}: alias peak {peak}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_sinc_phases_are_bounded_and_unusual_rates_use_cubic() {
+        for (rin, rout, phases) in [(44_100, 48_000, 160), (48_000, 44_100, 147),
+                                    (192_000, 48_000, 1)] {
+            let params = sinc_parameters(rin, rout);
+            assert_eq!(params.interpolation, SincInterpolationType::Nearest);
+            assert_eq!(params.oversampling_factor, phases);
+        }
+        let params = sinc_parameters(44_117, 48_000);
+        assert_eq!(params.interpolation, SincInterpolationType::Cubic);
+        for (rin, rout) in [(44_117, 48_000), (384_000, 8_000), (384_000, 44_100), (8_000, 384_000)] {
+            let params = sinc_parameters(rin, rout);
+            assert!(params.sinc_len * params.oversampling_factor <= 196_608);
+            let mut r = Resample::new(rin, rout, 1).unwrap();
+            let mut out = Vec::new();
+            r.process(&[0.0; 53], &mut out).unwrap();
+            r.flush(&mut out).unwrap();
+            assert_eq!(out.len(), (53 * rout).div_ceil(rin) as usize);
+            assert!(out.iter().all(|&x| x == 0.0));
+        }
+        for (rin, rout, channels) in [(0, 48_000, 2), (48_000, 1, 2), (44_100, 48_000, 0)] {
+            assert!(Resample::new(rin, rout, channels).is_err());
+        }
+    }
+
+    #[test]
+    fn queued_frames_include_the_resampler_input_that_has_not_reached_the_ring() {
+        let mut dev = FakeDevice::phone();
+        dev.buffered = 0;
+        let mut sink = UltraSink::new(dev);
+        sink.open(stereo(44_100)).unwrap();
+        let data = pattern(2 * 317);
+        assert_eq!(sink.write(&data).unwrap(), 317);
+        assert_eq!(sink.queued_frames(), 317);
     }
 
     #[test]
@@ -1789,7 +1926,7 @@ mod tests {
         let c = captured.lock().unwrap();
         assert_eq!(c.format, Some(OutFormat::I32));
         assert_eq!(c.samples.len(), data.len(), "nothing lost, nothing added");
-        assert!(c.samples.iter().zip(&data).all(|(g, d)| *g == f64::from(*d)), "not bit-exact");
+        assert!(c.samples.iter().zip(&data).all(|(g, d)| *g == *d), "not bit-exact");
     }
 
     #[test]
@@ -1834,8 +1971,8 @@ mod tests {
         assert!(sink.transport_is_bit_perfect());
         assert!(sink.open.as_ref().unwrap().resample.is_none());
         sink.start().unwrap();
-        let data: Vec<f64> = (0..8192).map(|i| {
-            let value = (i as i32).wrapping_mul(0x1234_5679);
+        let data: Vec<f64> = (0i32..8192).map(|i| {
+            let value = i.wrapping_mul(0x1234_5679);
             f64::from(value) / 2_147_483_648.0
         }).collect();
         write_all(&mut sink, &data, 2);
@@ -1873,6 +2010,15 @@ mod tests {
         assert!(before.elapsed() >= Duration::from_millis(40), "a full ring is waited on, not spun on");
         // the unplayed audio is reported, so the saved position does not run ahead
         assert_eq!(sink.queued_frames(), target_frames as u64 + 480);
+    }
+
+    #[test]
+    fn producer_wait_scales_with_pcm_reserve_and_bounds_control_latency() {
+        for rate in [8_000, 44_100, 48_000, 96_000, 384_000] {
+            assert_eq!(refill_wait(fill_frames(rate), rate), Duration::from_millis(40));
+            assert_eq!(refill_wait(rate as usize / 50, rate), Duration::from_millis(10));
+            assert_eq!(refill_wait(0, rate), Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -1946,7 +2092,7 @@ mod tests {
         sink.close();
         let c = captured.lock().unwrap();
         assert_eq!(c.samples.len(), data.len(), "everything was played exactly once");
-        assert!(c.samples.iter().zip(&data).all(|(g, d)| *g == f64::from(*d)), "order kept across the pause");
+        assert!(c.samples.iter().zip(&data).all(|(g, d)| *g == *d), "order kept across the pause");
     }
 
     #[test]

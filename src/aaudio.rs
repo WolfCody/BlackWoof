@@ -15,13 +15,12 @@
 //!   stream with a data callback, which only pulls from the ring that `ultra` fills.
 
 use std::os::raw::c_void;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::os::raw::{c_char, c_int};
 
-use crate::audio_engine::{f64_to_i16, Sink};
+use crate::audio_engine::{f32_to_i16, f64_to_i16, Sink};
 use crate::decoder::StreamInfo;
 use crate::error::{Error, ErrorKind};
 use crate::ultra::{Device, EdgeSignal, Feeder, Granted, OutFormat, Pipe, Request};
@@ -55,6 +54,7 @@ const CALLBACK_CONTINUE: i32 = 0;
 const USAGE_MEDIA: i32 = 1;
 const CONTENT_TYPE_MUSIC: i32 = 2;
 const STATE_PAUSING: i32 = 5;
+const STATE_PAUSED: i32 = 6;
 const STATE_STOPPING: i32 = 9;
 const STATE_STOPPED: i32 = 10;
 
@@ -105,6 +105,8 @@ extern "C" {
     fn AAudioStream_requestPause(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_requestStop(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_getState(stream: *mut AAudioStream) -> i32;
+    fn AAudioStream_getFramesWritten(stream: *mut AAudioStream) -> i64;
+    fn AAudioStream_getFramesRead(stream: *mut AAudioStream) -> i64;
     fn AAudioStream_waitForStateChange(
         stream: *mut AAudioStream,
         input_state: i32,
@@ -178,6 +180,7 @@ unsafe fn capture_granted(stream: *mut AAudioStream, get: Option<GetCapture>) ->
 pub struct AAudioSink {
     stream: *mut AAudioStream,
     channels: usize,
+    max_write_frames: usize,
     /// `requestStart` succeeded and the stream has not been stopped since.
     started: bool,
     /// The stream takes 16-bit integers (the fallback); `write` converts into `pcm`.
@@ -194,11 +197,34 @@ impl AAudioSink {
         AAudioSink {
             stream: ptr::null_mut(),
             channels: 0,
+            max_write_frames: 0,
             started: false,
             int16: false,
             pcm: Vec::new(),
             float_pcm: Vec::new(),
             prepared: 0,
+        }
+    }
+
+    /// `data` must cover the requested whole frames in this stream's format.
+    unsafe fn submit(&mut self, data: *const c_void, frames: usize) -> Result<usize, Error> {
+        let frames = frames.min(self.max_write_frames) as i32;
+        if frames == 0 { return Ok(0); }
+        if !self.started {
+            // AAudio requires timeout 0 for pre-start writes. Queue real audio
+            // before the device runs. Routes that refuse priming use normal writes.
+            let primed = AAudioStream_write(self.stream, data, frames, 0);
+            if AAudioStream_requestStart(self.stream) != OK {
+                return Err(Error::new(ErrorKind::OutputControl));
+            }
+            self.started = true;
+            if primed > 0 { return Ok(primed as usize); }
+        }
+        let written = AAudioStream_write(self.stream, data, frames, WRITE_TIMEOUT_NS);
+        if written < 0 {
+            Err(Error::new(ErrorKind::OutputWrite))
+        } else {
+            Ok(written as usize)
         }
     }
 }
@@ -272,6 +298,8 @@ impl Sink for AAudioSink {
         self.stream = stream;
         self.int16 = actual == FORMAT_PCM_I16;
         self.channels = info.channels as usize;
+        // Bound a legacy blocking write even for 8 kHz input or giant FLAC blocks.
+        self.max_write_frames = (info.sample_rate as usize / 10).max(1);
         self.started = false;
         Ok(())
     }
@@ -282,10 +310,10 @@ impl Sink for AAudioSink {
             return Err(failed);
         }
         // SAFETY: `stream` is a live stream owned by this sink.
-        if unsafe { AAudioStream_requestStart(self.stream) } != OK {
+        // Only resume here. A newly opened stream is primed by submit().
+        if self.started && unsafe { AAudioStream_requestStart(self.stream) } != OK {
             return Err(failed);
         }
-        self.started = true;
         Ok(())
     }
 
@@ -295,10 +323,18 @@ impl Sink for AAudioSink {
             return Err(failed);
         }
         // SAFETY: `stream` is a live stream owned by this sink.
-        if unsafe { AAudioStream_requestPause(self.stream) } != OK {
-            return Err(failed);
+        if !self.started || unsafe { pause_stream(self.stream) } { Ok(()) } else { Err(failed) }
+    }
+
+    fn paused_queued_frames(&self) -> u64 {
+        if self.stream.is_null() || !self.started { return 0; }
+        // Sample once when frozen. Do not query AAudio counters on every write.
+        unsafe {
+            let written = AAudioStream_getFramesWritten(self.stream);
+            let read = AAudioStream_getFramesRead(self.stream);
+            if read < 0 || written < read { return 0; }
+            (written - read) as u64
         }
-        Ok(())
     }
 
     fn write(&mut self, samples: &[f64]) -> Result<usize, Error> {
@@ -308,13 +344,36 @@ impl Sink for AAudioSink {
 
     fn begin_chunk(&mut self) { self.prepared = 0; }
 
+    fn accepts_f32(&self) -> bool { !self.int16 }
+
+    fn write_f32_chunk(&mut self, samples: &[f32], offset: usize) -> Result<usize, Error> {
+        if self.stream.is_null() || self.channels == 0 || offset > samples.len()
+            || !offset.is_multiple_of(self.channels) {
+            return Err(Error::new(ErrorKind::OutputWrite));
+        }
+        let frames = (samples.len() - offset) / self.channels;
+        let data = if self.int16 {
+            // A route may reopen in I16 halfway through a prepared float chunk.
+            if self.prepared != samples.len() {
+                self.pcm.clear();
+                self.pcm.extend(samples.iter().copied().map(f32_to_i16));
+                self.prepared = samples.len();
+            }
+            self.pcm[offset..].as_ptr().cast()
+        } else {
+            samples[offset..].as_ptr().cast()
+        };
+        // SAFETY: only the selected buffer is read and it lives through submit.
+        unsafe { self.submit(data, frames) }
+    }
+
     fn write_chunk(&mut self, samples: &[f64], offset: usize) -> Result<usize, Error> {
         if self.stream.is_null() || self.channels == 0 || offset > samples.len()
-            || offset % self.channels != 0
+            || !offset.is_multiple_of(self.channels)
         {
             return Err(Error::new(ErrorKind::OutputWrite));
         }
-        let frames = ((samples.len() - offset) / self.channels).min(i32::MAX as usize) as i32;
+        let frames = (samples.len() - offset) / self.channels;
         if frames == 0 {
             return Ok(0);
         }
@@ -338,12 +397,7 @@ impl Sink for AAudioSink {
         };
         // SAFETY: `data` points at `frames * channels` values in the format the stream was
         // opened with (f32 from `float_pcm`, or i16 from `pcm`); both outlive the call.
-        let written = unsafe { AAudioStream_write(self.stream, data, frames, WRITE_TIMEOUT_NS) };
-        if written < 0 {
-            Err(Error::new(ErrorKind::OutputWrite))
-        } else {
-            Ok(written as usize)
-        }
+        unsafe { self.submit(data, frames) }
     }
 
     fn drain(&mut self, should_abort: &dyn Fn() -> bool) -> Result<(), Error> {
@@ -433,9 +487,9 @@ unsafe extern "C" fn data_callback(
     // SAFETY: `user` is the `Box<Feeder>` made in `attach`. It is freed only after
     // `AAudioStream_close` has returned, after which no callback runs, and AAudio never runs
     // two data callbacks of one stream at the same time.
+    if user.is_null() || audio.is_null() || frames <= 0 { return CALLBACK_CONTINUE; }
     let feeder = &mut *(user as *mut Feeder);
-    let frames = frames.max(0) as usize;
-    let _ = catch_unwind(AssertUnwindSafe(|| feeder.fill_raw(audio, frames)));
+    feeder.fill_or_silence(audio, frames as usize);
     CALLBACK_CONTINUE
 }
 
@@ -494,22 +548,17 @@ impl AAudioDevice {
         }
     }
 
-    /// Pauses a started stream and gives the pause a moment to take effect, so that no data
-    /// callback is running when this returns (bounded wait).
-    ///
-    /// # Safety
-    /// `self.stream` must be a live stream.
-    unsafe fn pause_and_wait(&mut self) -> bool {
-        if AAudioStream_requestPause(self.stream) != OK {
-            return false;
-        }
-        let state = AAudioStream_getState(self.stream);
-        if state == STATE_PAUSING {
-            let mut next: i32 = state;
-            let _ = AAudioStream_waitForStateChange(self.stream, state, &mut next, PAUSE_WAIT_NS);
-        }
-        true
+}
+
+/// A pause request is asynchronous. A timeout or disconnect must not leave a
+/// worker asleep while its output is still active. Called only by the stream owner.
+unsafe fn pause_stream(stream: *mut AAudioStream) -> bool {
+    if AAudioStream_requestPause(stream) != OK { return false; }
+    let mut state = AAudioStream_getState(stream);
+    if state == STATE_PAUSING {
+        let _ = AAudioStream_waitForStateChange(stream, STATE_PAUSING, &mut state, PAUSE_WAIT_NS);
     }
+    state == STATE_PAUSED
 }
 
 impl Device for AAudioDevice {
@@ -647,7 +696,7 @@ impl Device for AAudioDevice {
             return false;
         }
         // SAFETY: `stream` is live and owned here.
-        unsafe { self.pause_and_wait() }
+        unsafe { pause_stream(self.stream) }
     }
 
     fn smooth_stop(&mut self) {
@@ -694,7 +743,7 @@ impl Device for AAudioDevice {
             // SAFETY: `stream` is live and owned here.
             unsafe {
                 if self.started {
-                    let _ = self.pause_and_wait();
+                    let _ = pause_stream(self.stream);
                 }
             }
             self.discard();

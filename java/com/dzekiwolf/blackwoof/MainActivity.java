@@ -45,6 +45,8 @@ public final class MainActivity extends Activity {
     private static final int RED = 0xFFFF3B30;
 
     private static volatile MainActivity current;
+    static boolean isVisible() { return current != null; }
+    private static final Handler main = new Handler(Looper.getMainLooper());
     // Only RAM: Android owns the actual grant and remembers a denial. Never poll permissions.
     private static boolean startupPermissionConsidered;
     private boolean audioPermissionPending;
@@ -108,7 +110,7 @@ public final class MainActivity extends Activity {
         if (savedInstanceState == null) {
             handleIntent(getIntent());
         }
-        render();
+        // onResume renders the first visible frame.
     }
 
     @Override
@@ -122,6 +124,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         current = this;
+        PlayerService.visibilityChanged();
         render();
         maybeRequestStartupAudioPermission();
     }
@@ -130,6 +133,7 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         if (current == this) {
             current = null;
+            PlayerService.visibilityChanged();
         }
         uiHandler.removeCallbacks(progressTick);
         dragging = false;
@@ -139,7 +143,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (onLibrary && Native.LOADED) {
-            apply(Native.nativeClick(Native.ID_BACK));
+            click(Native.ID_BACK);
         } else {
             super.onBackPressed();
         }
@@ -170,12 +174,15 @@ public final class MainActivity extends Activity {
         if (!Native.LOADED || uri == null || !"content".equals(uri.getScheme())) {
             return;
         }
-        try {
-            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch (Exception e) {
-            // Not every provider offers a lasting grant; the file may then not reopen later.
-        }
-        apply(Native.nativeOpenExternal(uri.toString()));
+        final Context app = getApplicationContext();
+        dispatch(() -> {
+            try {
+                app.getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception e) {
+                // Providers may grant access only for the current session.
+            }
+            return Native.nativeOpenExternal(uri.toString());
+        });
     }
 
     /** Android's Storage Access Framework grants read access to the chosen document.
@@ -209,16 +216,31 @@ public final class MainActivity extends Activity {
     }
 
     private void click(int id) {
-        if (Native.LOADED) {
-            apply(Native.nativeClick(id));
-        }
+        dispatch(() -> Native.nativeClick(id));
     }
 
-    /** Things only an Activity can do, as Rust asked. */
+    private interface Action { int run(); }
+
+    private void dispatch(Action action) {
+        final Context app = getApplicationContext();
+        Native.control(() -> {
+            final int effects = action.run();
+            if (effects == 0) return;
+            main.post(() -> {
+                if ((effects & Native.EFFECT_START_SERVICE) != 0) startPlaybackService(app);
+                // Rotation or a picker can replace the original Activity while opening a URI.
+                MainActivity activity = current;
+                if (activity != null) activity.apply(effects);
+            });
+        });
+    }
+
+    private void seek(String uri, int value) {
+        dispatch(() -> Native.nativeSeek(uri, value));
+    }
+
+    /** Things only a visible Activity can do, as Rust asked. */
     private void apply(int effects) {
-        if ((effects & Native.EFFECT_START_SERVICE) != 0) {
-            startPlaybackService();
-        }
         if ((effects & Native.EFFECT_REQUEST_PERMISSION) != 0) {
             requestAudioPermission();
         }
@@ -251,11 +273,15 @@ public final class MainActivity extends Activity {
      * Android 15/17 rule). The service ends itself when Rust says playback is over, and leaving
      * this screen does not stop the music.
      */
-    private void startPlaybackService() {
+    private static void startPlaybackService(Context app) {
+        if (PlayerService.isRunning()) return;
         try {
-            startForegroundService(new Intent(this, PlayerService.class));
+            app.startForegroundService(new Intent(app, PlayerService.class));
         } catch (RuntimeException e) {
-            // Playback continues without the service; Android may limit it in the background.
+            // A gated worker has no way to get focus without its service.
+            Native.control(() -> {
+                if (!PlayerService.isRunning()) Native.nativeShutdown();
+            });
         }
     }
 
@@ -428,7 +454,7 @@ public final class MainActivity extends Activity {
         if (keyboard != null) keyboard.hideSoftInputFromWindow(searchField.getWindowToken(), 0);
         searchField.clearFocus();
         host.requestFocus();
-        Native.nativeSearch(text);
+        Native.control(() -> Native.nativeSearch(text));
     }
 
     /** Draw only the monospaced character line, but retain Android SeekBar's touch,
@@ -487,15 +513,16 @@ public final class MainActivity extends Activity {
                 uiHandler.removeCallbacks(progressTick);
             }
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                bar.invalidate();
+                // Programmatic updates already invalidate SeekBar through setProgress.
+                if (fromUser) bar.invalidate();
                 // Drag commits only on release; keyboard/accessibility changes are discrete.
                 if (fromUser && !dragging && current == MainActivity.this && Native.LOADED
-                        && !progressUri.isEmpty()) apply(Native.nativeSeek(progressUri, value));
+                        && !progressUri.isEmpty()) seek(progressUri, value);
             }
             @Override public void onStopTrackingTouch(SeekBar bar) {
                 dragging = false;
                 if (current == MainActivity.this && Native.LOADED && !dragUri.isEmpty()) {
-                    apply(Native.nativeSeek(dragUri, bar.getProgress()));
+                    seek(dragUri, bar.getProgress());
                 }
                 refreshProgress();
             }
@@ -511,13 +538,17 @@ public final class MainActivity extends Activity {
             progressUri = "";
             progressBar.setEnabled(false);
             progressBar.setProgress(0);
-            progressTime.setText("--:-- / --:--");
+            if (!TextUtils.equals(progressTime.getText(), "--:-- / --:--")) {
+                progressTime.setText("--:-- / --:--");
+            }
             return;
         }
         progressUri = parts[5];
         progressBar.setEnabled("1".equals(parts[1]));
-        progressBar.setProgress(Math.max(0, id(parts[0])));
-        progressTime.setText(parts[3] + " / " + parts[4]);
+        int value = Math.max(0, id(parts[0]));
+        if (progressBar.getProgress() != value) progressBar.setProgress(value);
+        String time = parts[3] + " / " + parts[4];
+        if (!TextUtils.equals(progressTime.getText(), time)) progressTime.setText(time);
         // One small read per second only on the visible playing screen. No background timer.
         if ("1".equals(parts[2])) uiHandler.postDelayed(progressTick, 1000);
     }

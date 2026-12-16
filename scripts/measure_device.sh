@@ -2,6 +2,7 @@
 # External Stage 7 snapshots. No app logs, new permissions, files or settings.
 set -euo pipefail
 pkg=com.dzekiwolf.blackwoof
+if [ "${AUDIT_APK:-0}" = 1 ]; then pkg="$pkg.audit"; fi
 label="${1:-snapshot}"
 adb get-state >/dev/null
 printf 'BLACK WOOF: %s\n' "$label"
@@ -18,3 +19,5 @@ printf '\n=== Memory snapshot ===\n'
 adb shell dumpsys meminfo "$pkg"
 printf '\n=== Battery state (whole device, not app energy) ===\n'
 adb shell dumpsys battery
+printf '\n=== Battery statistics for %s (cumulative, no reset) ===\n' "$pkg"
+adb shell dumpsys batterystats --charged "$pkg"
