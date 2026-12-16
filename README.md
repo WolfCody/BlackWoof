@@ -6,6 +6,8 @@
 
 ## Текущее состояние
 
+[Аудит аудиодвижка и фонового воспроизведения](docs/AUDIO_AUDIT.md) содержит результаты тестов на Linux, ограничения измерений и сценарии проверки на Android.
+
 В коде реализованы MediaStore, очередь, Previous/Next, Shuffle/Repeat, сохранение последнего трека и позиции, Foreground Service, MediaSession, аудиофокус, системная плитка последнего трека, Gaming — Symphonia lite и Professional — ULTRA HD, эквалайзер и пресеты, папки, поиск, текстовая перемотка и режим стримера. Наличие функций в исходниках не означает, что все сценарии проверены на телефоне.
 
 Базовая сборка до оптимизации: [CI #49](https://github.com/WolfCody/BlackWoof/actions/runs/48951775263), commit `0ef2f9c`: 102 host tests passed, APK 1,151,616 bytes, native library 1,046,432 bytes, DEX 21,256 bytes. CI проверяет arm64-v8a, minSdk 28, targetSdk 35, четыре разрешения для локальной библиотеки и сервиса (без INTERNET), 16 KB alignment, подпись, 13 JNI exports и JNI_OnLoad, отсутствие Android logging API и политику зависимостей. Repeatability относится только к .so и DEX внутри одного запуска.
