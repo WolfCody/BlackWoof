@@ -946,11 +946,17 @@ mod tests {
             let (samples, err) = drain(&mut dec);
             assert!(err.is_none(), "{name}: decode error {err:?}");
             assert_eq!(samples.len() * 4, reference.len(), "{name}: length differs");
+            let mut lite = Decoder::open(File::open(&path).unwrap()).unwrap();
+            let mut float = Vec::new();
+            while lite.read_f32(&mut float, 4096).unwrap() {}
+            assert_eq!(float.len(), samples.len(), "{name}: float length differs");
             for (i, (s, r)) in samples.iter().zip(reference.chunks_exact(4)).enumerate() {
                 let want = i32::from_le_bytes([r[0], r[1], r[2], r[3]]);
                 // Exact: a power-of-two scaling of a value that fits in the mantissa.
                 let got = (*s) * 2_147_483_648.0;
                 assert_eq!(got, f64::from(want), "{name}: sample {i} differs");
+                let rounded = (f64::from(want) / 2_147_483_648.0) as f32;
+                assert_eq!(float[i], rounded, "{name}: float sample {i} differs");
             }
             checked += 1;
         }
