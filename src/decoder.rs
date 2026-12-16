@@ -110,7 +110,9 @@ impl Decoder {
         // Cover art is never wanted. The metadata log lives as long as the format reader, so
         // without a limit a picture would stay in memory for the whole track. A limit of one
         // byte makes the readers skip every picture instead of loading it.
-        let meta_opts = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(1));
+        let meta_opts = MetadataOptions::default()
+            .limit_visual_bytes(Limit::Maximum(1))
+            .limit_tag_bytes(Limit::Maximum(64 * 1024));
         let format = get_probe()
             .probe(&Hint::new(), mss, FormatOptions::default(), meta_opts)
             .map_err(|e| match e {
@@ -307,6 +309,10 @@ impl Decoder {
             match self.decoder.decode(&packet) {
                 Ok(buf) => {
                     if buf.frames() == 0 {
+                        failures += 1;
+                        if failures > MAX_CONSECUTIVE_ERRORS {
+                            return Err(Error::new(ErrorKind::Corrupt));
+                        }
                         continue;
                     }
                     let spec = buf.spec();

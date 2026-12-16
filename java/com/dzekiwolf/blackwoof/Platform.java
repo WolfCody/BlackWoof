@@ -151,19 +151,13 @@ final class Platform {
         if (context == null) {
             return null;
         }
-        Cursor cursor = null;
-        try {
-            cursor = context.getContentResolver().query(
-                    Uri.parse(uri), new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null);
+        try (Cursor cursor = context.getContentResolver().query(
+                    Uri.parse(uri), new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
-                return cursor.getString(0);
+                return clean(cursor.getString(0));
             }
         } catch (Exception e) {
             // the name simply stays unknown
-        } finally {
-            if (cursor != null) {
-                cursor.close();
-            }
         }
         return null;
     }

@@ -1,5 +1,9 @@
 package com.dzekiwolf.blackwoof;
 
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
 /** JNI entry points of libblackwoof.so. All decisions live in Rust; these only carry input. */
 final class Native {
     /** Must match API_VERSION in src/android_bridge.rs. */
@@ -49,6 +53,16 @@ final class Native {
     static final int FOCUS_GRANTED = 101;
 
     private Native() {
+    }
+
+    // Content providers, fsync and joining the previous audio worker can all block.
+    // Keep user commands in order, off the main looper. No idle polling or Activity owner.
+    private static final ThreadPoolExecutor CONTROL = new ThreadPoolExecutor(
+            0, 1, 15, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+            task -> new Thread(task, "bw-control"));
+
+    static void control(Runnable command) {
+        if (LOADED) CONTROL.execute(command);
     }
 
     static native int nativeApiVersion();

@@ -45,6 +45,11 @@ public final class PlayerService extends Service {
     private static final int BIT_NEXT = 4;
 
     private static volatile PlayerService instance;
+    private boolean finishing;
+
+    static boolean isRunning() {
+        return instance != null;
+    }
 
     private Handler handler;
     private MediaSession session;
@@ -161,12 +166,12 @@ public final class PlayerService extends Service {
         session.setActive(true);
 
         // Satisfies startForegroundService() at once, so a later stop can never race it.
-        enterForeground();
-        instance = this;
+        if (enterForeground()) instance = this;
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (finishing) return START_NOT_STICKY;
         String action = intent == null ? null : intent.getAction();
         if (ACTION_TILE_TOGGLE.equals(action)) {
             toggleFromTile();
@@ -174,7 +179,7 @@ public final class PlayerService extends Service {
         }
         if (ACTION_STOP.equals(action)) {
             command(Native.CMD_STOP);
-            finish();
+            if (!Native.LOADED) finish();
             return START_NOT_STICKY;
         }
         int command = 0;
@@ -189,7 +194,6 @@ public final class PlayerService extends Service {
             command(command);
             return START_NOT_STICKY;
         }
-        enterForeground();
         // Rust pushes the current picture; if nothing is active there is nothing to keep alive.
         if (!Native.LOADED || Native.nativeServiceReady() == 0) {
             finish();
@@ -199,7 +203,6 @@ public final class PlayerService extends Service {
 
     /** A real tile click is the user gesture; foreground first, then focus and playback. */
     private void toggleFromTile() {
-        enterForeground();
         if (!Native.LOADED) {
             finish();
             return;
@@ -221,24 +224,33 @@ public final class PlayerService extends Service {
             }
             return;
         }
-        int effects = Native.nativeCommand(Native.CMD_PLAY);
-        if (before == Native.TILE_READY && (effects & Native.EFFECT_START_SERVICE) == 0) {
-            PlaybackTile.message(this, R.string.qs_cannot_play);
-            finish();
-            return;
-        }
-        if (Native.nativeServiceReady() == 0) {
-            finish();
-        }
+        Native.control(() -> {
+            if (instance != this) return;
+            int effects = Native.nativeCommand(Native.CMD_PLAY);
+            if (before == Native.TILE_READY && (effects & Native.EFFECT_START_SERVICE) == 0) {
+                handler.post(() -> {
+                    if (instance == this) PlaybackTile.message(this, R.string.qs_cannot_play);
+                });
+                stopService();
+            }
+        });
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // Explicit dismissal closes the player. Home, screen off and rotation do not.
+        command(Native.CMD_STOP);
+        if (!Native.LOADED) finish();
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
     public void onDestroy() {
-        instance = null;
+        if (instance == this) instance = null;
         handler.removeCallbacksAndMessages(null);
-        if (Native.LOADED) {
-            Native.nativeSave();
-        }
+        // Normal finish follows a terminal engine event. Unexpected service loss
+        // must also close paused and focus-gated workers, off the main looper.
+        if (!finishing) Native.control(Native::nativeShutdown);
         abandonFocusNow();
         session.release();
         PlaybackTile.playbackChanged();
@@ -253,9 +265,7 @@ public final class PlayerService extends Service {
     // ---- applying what Rust decided -------------------------------------------------------
 
     private static void command(int command) {
-        if (Native.LOADED) {
-            Native.nativeCommand(command);
-        }
+        Native.control(() -> Native.nativeCommand(command));
     }
 
     private void apply(int newState, String newTitle, String newArtist, int newActions) {
@@ -290,17 +300,27 @@ public final class PlayerService extends Service {
         getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, buildNotification());
     }
 
-    private void enterForeground() {
-        Notification notification = buildNotification();
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-        } else {
-            startForeground(NOTIFICATION_ID, notification);
+    private boolean enterForeground() {
+        try {
+            Notification notification = buildNotification();
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFICATION_ID, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+            return true;
+        } catch (RuntimeException denied) {
+            Native.control(Native::nativeShutdown);
+            finish();
+            return false;
         }
     }
 
     private void finish() {
+        if (finishing) return;
+        finishing = true;
+        if (instance == this) instance = null;
         stopForeground(Service.STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
@@ -370,7 +390,12 @@ public final class PlayerService extends Service {
                     }, handler)
                     .build();
         }
-        int result = audio.requestAudioFocus(focusRequest);
+        int result;
+        try {
+            result = audio.requestAudioFocus(focusRequest);
+        } catch (RuntimeException denied) {
+            result = AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+        }
         if (Native.LOADED) {
             Native.nativeFocus(result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
                     ? Native.FOCUS_GRANTED : Native.FOCUS_DENIED);
@@ -383,7 +408,11 @@ public final class PlayerService extends Service {
             AudioFocusRequest old = focusRequest;
             focusRequest = null;
             ++focusGeneration;
-            audio.abandonAudioFocusRequest(old);
+            try {
+                audio.abandonAudioFocusRequest(old);
+            } catch (RuntimeException ignored) {
+                // The listener was invalidated above. Still release the media session.
+            }
         }
     }
 }

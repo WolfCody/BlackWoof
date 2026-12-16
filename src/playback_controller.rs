@@ -13,7 +13,7 @@ use crate::decoder::TrackTags;
 use std::collections::BTreeMap;
 use crate::equalizer::{EqPreset, BANDS};
 use crate::error::ErrorKind;
-use crate::fd::take_fd;
+use std::fs::File;
 use crate::media_session;
 use crate::playlist::{Playlist, Track};
 use crate::storage::{self, Last, Settings};
@@ -58,8 +58,8 @@ const DUCK_GAIN: f32 = 0.3;
 /// What the platform side (Java) can do for Rust. Every call is best effort: failures must
 /// never disturb playback. None of them may call back into Rust synchronously.
 pub trait Platform: Send + Sync {
-    /// Opens `uri` for reading and returns a detached descriptor (ownership moves to Rust).
-    fn open_fd(&self, uri: &str) -> Option<i32>;
+    /// Opens `uri` for reading and returns the owned file. No raw descriptors leave JNI.
+    fn open_file(&self, uri: &str) -> Option<File>;
     /// One line per track: `id<TAB>title<TAB>artist<TAB>folder<TAB>duration_ms`.
     /// `None` if the query failed.
     fn query_tracks(&self) -> Option<String>;
@@ -372,6 +372,12 @@ impl Controller {
                     core.auto_paused = false;
                     core.focus_pending = false;
                     self.engine.stop();
+                    // A queued EOF follow-up is now cancelled. No further event will
+                    // arrive if the worker had already published its final state.
+                    if !self.engine.state().0.is_active() {
+                        self.platform.stop_service();
+                        self.platform.abandon_focus();
+                    }
                 }
                 _ => {}
             }
@@ -546,8 +552,17 @@ impl Controller {
 
     pub fn shutdown(&self) {
         let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
-        self.core().library_note = Note::None;
+        {
+            let mut core = self.core();
+            core.library_note = Note::None;
+            core.focus_pending = false;
+            core.auto_paused = false;
+            core.restore_ms = self.position(&core);
+            self.save(&core, core.restore_ms);
+        }
+        // Do not hold core: a worker may be reporting tags or its last state.
         self.engine.shutdown();
+        self.platform.ui_changed();
     }
 
     // ---- what the screen shows ----------------------------------------------------------
@@ -888,14 +903,8 @@ impl Controller {
 
     fn start_with_pause(&self, mut track: Track, start_ms: u64, paused: bool) -> i32 {
         if track.duration_ms == 0 { track.duration_ms = self.platform.duration_ms(&track.uri); }
-        let Some(fd) = self.platform.open_fd(&track.uri) else {
+        let Some(file) = self.platform.open_file(&track.uri) else {
             return self.failed_start(&track, start_ms, Note::Unavailable);
-        };
-        let file = match take_fd(fd) {
-            Ok(file) => file,
-            Err(_) => {
-                return self.failed_start(&track, start_ms, Note::Unavailable);
-            }
         };
         // Start gated on Android; probing is allowed but no PCM is written before focus.
         let wait_focus = !paused && self.platform.requires_focus_grant();
@@ -1055,7 +1064,6 @@ mod tests {
     use crate::error::Error;
     use crate::testutil::{lock_fd, open_temp, wav_bytes};
     use crate::ui::ID_PLAY_PAUSE;
-    use std::os::fd::IntoRawFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -1074,10 +1082,10 @@ mod tests {
     }
 
     impl Platform for FakePlatform {
-        fn open_fd(&self, _uri: &str) -> Option<i32> {
+        fn open_file(&self, _uri: &str) -> Option<File> {
             self.opens.fetch_add(1, Ordering::SeqCst);
             if self.refuse_open.load(Ordering::SeqCst) { return None; }
-            Some(open_temp(&self.wav).into_raw_fd())
+            Some(open_temp(&self.wav))
         }
         fn query_tracks(&self) -> Option<String> {
             self.queries.fetch_add(1, Ordering::SeqCst);
@@ -1482,6 +1490,45 @@ mod tests {
         c.advance();
         assert_eq!(c.core().current.as_ref().unwrap().uri, uri);
         assert_eq!(c.engine.state().0, State::Playing);
+        c.shutdown();
+    }
+
+    #[test]
+    fn stop_after_eof_cancels_an_already_scheduled_advance() {
+        let _g = lock_fd();
+        let (c, p) = controller(500);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        c.click(ID_ITEM_BASE);
+        wait_for(&c, State::Ended);
+        assert!(matches!(c.on_engine_event(State::Ended, None), Some(Followup::Advance)));
+        c.command(CMD_STOP);
+        c.advance();
+        assert_eq!(p.opens.load(Ordering::SeqCst), 1);
+        c.shutdown();
+    }
+
+    #[test]
+    fn teardown_clears_pending_focus_and_preserves_the_position() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        c.open_external("content://test/audio");
+        wait_for(&c, State::Playing);
+        std::thread::sleep(Duration::from_millis(35));
+        c.command(CMD_PAUSE);
+        wait_for(&c, State::Paused);
+        let pos = c.engine.position_ms();
+        assert!(pos > 0);
+        p.focus_required.store(true, Ordering::SeqCst);
+        c.command(CMD_PLAY);
+        c.shutdown();
+        assert_eq!(c.core().restore_ms, pos);
+        assert!(!c.core().focus_pending);
+        c.on_focus(FOCUS_GRANTED);
+        assert_eq!(c.engine.state().0, State::Idle);
+        assert_eq!(c.command(CMD_PLAY), EFFECT_START_SERVICE);
+        wait_for(&c, State::Paused);
+        assert_eq!(c.engine.position_ms(), pos);
         c.shutdown();
     }
 

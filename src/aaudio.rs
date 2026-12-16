@@ -15,7 +15,6 @@
 //!   stream with a data callback, which only pulls from the ring that `ultra` fills.
 
 use std::os::raw::c_void;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -433,9 +432,9 @@ unsafe extern "C" fn data_callback(
     // SAFETY: `user` is the `Box<Feeder>` made in `attach`. It is freed only after
     // `AAudioStream_close` has returned, after which no callback runs, and AAudio never runs
     // two data callbacks of one stream at the same time.
+    if user.is_null() || audio.is_null() || frames <= 0 { return CALLBACK_CONTINUE; }
     let feeder = &mut *(user as *mut Feeder);
-    let frames = frames.max(0) as usize;
-    let _ = catch_unwind(AssertUnwindSafe(|| feeder.fill_raw(audio, frames)));
+    feeder.fill_or_silence(audio, frames as usize);
     CALLBACK_CONTINUE
 }
 

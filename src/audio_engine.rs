@@ -38,7 +38,7 @@ pub trait Sink {
     fn open(&mut self, info: StreamInfo) -> Result<(), Error>;
     fn start(&mut self) -> Result<(), Error>;
     fn pause(&mut self) -> Result<(), Error>;
-    /// Blocking write of interleaved samples (32-bit float, nominal range -1.0..=1.0).
+    /// Blocking write of interleaved samples (f64, nominal range -1.0..=1.0).
     /// Returns the number of FRAMES accepted, which may be fewer than offered.
     fn write(&mut self, samples: &[f64]) -> Result<usize, Error>;
     /// Start a new immutable decoded chunk (including chunks of identical length).
@@ -221,12 +221,14 @@ impl Shared {
     }
 
     fn finish(&self, state: State, error: Option<ErrorKind>) {
-        {
+        let (state, error) = {
             let mut c = lock(&self.ctl);
-            c.state = state;
-            c.error = error;
+            // STOP may arrive between drain and publication of EOF (or a read error).
+            c.state = if c.stop { State::Stopped } else { state };
+            c.error = if c.stop { None } else { error };
             self.cv.notify_all();
-        }
+            (c.state, c.error)
+        };
         self.notify(state, error);
     }
 
@@ -412,8 +414,11 @@ impl Engine {
     /// State events must match the selected URI and the currently published session.
     pub fn session_matches(&self, uri: &str, state: State) -> bool {
         let session = lock(&self.session);
-        session.as_ref().is_some_and(|s|
-            s.shared.track_uri.as_deref() == Some(uri) && lock(&s.shared.ctl).state == state)
+        session.as_ref().is_some_and(|s| {
+            let control = lock(&s.shared.ctl);
+            s.shared.track_uri.as_deref() == Some(uri) && control.state == state
+                && !(state == State::Ended && control.stop)
+        })
     }
 
     /// A pause requested while the decoder is still opening must survive a reconfiguration.
@@ -474,6 +479,17 @@ impl Engine {
     }
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Dropping JoinHandle alone detaches a paused worker forever. Signal it even
+        // on unwinding. Do not join here: the last owner may be an observer.
+        if let Some(session) = lock(&self.session).take() {
+            session.shared.silence();
+            session.shared.set_stop();
+        }
+    }
+}
+
 fn thread_main(shared: Arc<Shared>, file: File, factory: SinkFactory, start_ms: u64) {
     let outcome = catch_unwind(AssertUnwindSafe(|| run(&shared, file, &*factory, start_ms)));
     if outcome.is_err() {
@@ -502,6 +518,8 @@ struct Playback {
     started: bool,
     /// Pause is in effect (the thread is, or is about to be, asleep).
     paused: bool,
+    /// A broken device must not keep running while the worker sleeps.
+    closed_on_pause: bool,
     reopen_left: u32,
 }
 
@@ -531,6 +549,13 @@ fn play_track(
     }
     let info = dec.info();
     shared.set_rate(info.sample_rate);
+    // A seek while paused or awaiting focus should neither decode hours of audio
+    // nor reserve an exclusive device. The first packet provided the tags above.
+    if shared.flags().1 {
+        shared.set_state(State::Paused);
+        shared.wait_while_paused();
+        if shared.flags().0 { return Ok(State::Stopped); }
+    }
     if start_ms > 0 {
         // Never hide decoder errors during a seek: playback from a wrong position
         // would also make the saved progress inaccurate.
@@ -548,7 +573,9 @@ fn play_track(
     sink.open(info)?;
     let mut buf: Vec<f64> = Vec::with_capacity((CHUNK_FRAMES + 2048) * info.channels as usize);
     let mut eq = Equalizer::new(Arc::clone(&shared.eq), info.sample_rate, info.channels as usize);
-    let mut pb = Playback { started: false, paused: false, reopen_left: MAX_REOPEN };
+    let mut pb = Playback {
+        started: false, paused: false, closed_on_pause: false, reopen_left: MAX_REOPEN,
+    };
     let result = pump(shared, &mut dec, &mut *sink, &mut buf, &mut eq, info, &mut pb);
     let drain_result = if matches!(result, Ok(State::Ended)) {
         // A failed tail is not a natural end and must not auto-advance.
@@ -617,18 +644,12 @@ fn pump(
     pb: &mut Playback,
 ) -> Result<State, Error> {
     // A seek of a paused track must not announce Playing or write audio before resume.
-    if shared.flags().1 {
-        if gate(shared, sink, info, pb)? == Flow::Stop { return Ok(State::Stopped); }
-    }
+    if gate(shared, sink, info, pb)? == Flow::Stop { return Ok(State::Stopped); }
     let mut volume = GainRamp::new(f32::from_bits(shared.gain.load(Ordering::Relaxed)), info.sample_rate);
     shared.set_state(State::Playing);
     loop {
-        if shared.mode == SoundMode::Gaming {
-            // Do not decode or run EQ for another chunk after a pause request.
-            if gate(shared, sink, info, pb)? == Flow::Stop { return Ok(State::Stopped); }
-        } else if shared.flags().0 {
-            return Ok(State::Stopped);
-        }
+        // Neither mode should decode or run DSP after a pause request.
+        if gate(shared, sink, info, pb)? == Flow::Stop { return Ok(State::Stopped); }
         buf.clear();
         let read = dec.read(buf, CHUNK_FRAMES);
         eq.process(buf);
@@ -661,7 +682,10 @@ fn gate(
         if !pause {
             if pb.paused {
                 pb.paused = false;
-                if pb.started && sink.start().is_err() {
+                if pb.closed_on_pause {
+                    sink.open(info)?;
+                    pb.closed_on_pause = false;
+                } else if pb.started && sink.start().is_err() {
                     reopen(sink, info, pb, ErrorKind::OutputControl)?;
                 }
                 shared.set_state(State::Playing);
@@ -671,9 +695,14 @@ fn gate(
         if !pb.paused {
             pb.paused = true;
             if pb.started {
-                // A failing pause (output already gone) is dealt with on resume.
-                let _ = sink.pause();
                 shared.set_queued(sink.queued_frames());
+                if sink.pause().is_err() {
+                    sink.close();
+                    pb.started = false;
+                    pb.closed_on_pause = true;
+                } else {
+                    shared.set_queued(sink.queued_frames());
+                }
             }
             shared.set_state(State::Paused);
         }
@@ -714,13 +743,13 @@ fn write_all(
                     shared.set_queued(sink.queued_frames());
                 }
             }
-            Ok(frames) => {
-                offset = (offset + frames * channels).min(samples.len());
+            Ok(frames) if frames <= (samples.len() - offset) / channels => {
+                offset += frames * channels;
                 idle = 0;
                 shared.add_frames(frames as u64);
                 shared.set_queued(sink.queued_frames());
             }
-            Err(_) => reopen(sink, info, pb, ErrorKind::OutputWrite)?,
+            Ok(_) | Err(_) => reopen(sink, info, pb, ErrorKind::OutputWrite)?,
         }
     }
     Ok(Flow::Go)
@@ -770,6 +799,7 @@ mod tests {
         hold_drain: bool,
         fail_drain: bool,
         fail_open: bool,
+        fail_pause: bool,
         panic_open: bool,
         fail_all_writes: bool,
         /// 1-based index of one write call that fails (0 = none).
@@ -805,6 +835,7 @@ mod tests {
 
         fn pause(&mut self) -> Result<(), Error> {
             lock(&self.rec).pauses += 1;
+            if self.cfg.fail_pause { return Err(Error::new(ErrorKind::OutputControl)); }
             Ok(())
         }
 
@@ -1182,12 +1213,43 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(e.position_ms(), 100);
+        assert!(lock(&rec).opens.is_empty(), "paused track must not reserve a device");
         assert_eq!(lock(&rec).starts, 0);
         assert_eq!(lock(&rec).frames, 0);
         e.resume();
         assert_eq!(wait_final(&e, 10).0, State::Ended);
         assert!(lock(&rec).frames > 0);
         e.shutdown();
+    }
+
+    #[test]
+    fn failed_pause_closes_the_stream_before_sleep_and_reopens_on_resume() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg { delay_ms: 5, fail_pause: true, ..Cfg::default() });
+        e.play(open_temp(&wav_bytes(44_100, 2, 100_000))).unwrap();
+        wait_until(5, || lock(&rec).frames > 0);
+        e.pause();
+        wait_until(5, || e.state().0 == State::Paused);
+        assert_eq!(lock(&rec).closes, 1);
+        e.resume();
+        assert_eq!(wait_final(&e, 5).0, State::Ended);
+        assert_eq!(lock(&rec).opens.len(), 2);
+        assert_eq!(lock(&rec).frames, 100_000);
+    }
+
+    #[test]
+    fn dropping_a_paused_engine_releases_its_file() {
+        let _g = lock_fd();
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let e = engine(&rec, Cfg::default());
+        let file = open_temp(&wav_bytes(44_100, 1, 100_000));
+        let fd = file.as_raw_fd();
+        e.play_at_with_pause(file, 0, true).unwrap();
+        wait_until(5, || e.state().0 == State::Paused);
+        drop(e);
+        wait_until(5, || !is_open(fd));
+        assert!(lock(&rec).opens.is_empty());
     }
 
     #[test]

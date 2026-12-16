@@ -57,9 +57,13 @@ fn controller() -> &'static Controller {
         engine.set_observer(Arc::new(|state, error| {
             if let Some(Followup::Advance) = controller().on_engine_event(state, error) {
                 // Starting the next track joins the thread that is calling: use another one.
-                let _ = std::thread::Builder::new()
+                if std::thread::Builder::new()
                     .name("bw-advance".to_string())
-                    .spawn(|| controller().advance());
+                    .spawn(|| controller().advance()).is_err() {
+                    // Never join the observer thread here, including under resource pressure.
+                    AndroidPlatform.stop_service();
+                    AndroidPlatform.abandon_focus();
+                }
             }
         }));
         Controller::new(engine, Arc::new(AndroidPlatform))
@@ -99,7 +103,6 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
 enum Target {
     Service,
     Activity,
-    Platform,
 }
 
 /// Runs `f` with an attached JNI environment. A Java exception is cleared afterwards.
@@ -114,10 +117,9 @@ fn with_env<R>(f: impl FnOnce(&mut JNIEnv, &Classes) -> Option<R>) -> Option<R> 
     result
 }
 
-fn class_of(global: &GlobalRef) -> JClass<'static> {
-    // SAFETY: the global reference keeps the class object alive; this wrapper does not own it
-    // and dropping the wrapper releases nothing.
-    unsafe { JClass::from_raw(global.as_obj().as_raw()) }
+fn class_of(global: &GlobalRef) -> &JClass<'static> {
+    // All entries in Classes originate from find_class in JNI_OnLoad.
+    global.as_obj().into()
 }
 
 fn call_void(target: Target, name: &str) {
@@ -125,9 +127,8 @@ fn call_void(target: Target, name: &str) {
         let global = match target {
             Target::Service => &c.service,
             Target::Activity => &c.activity,
-            Target::Platform => &c.platform,
         };
-        env.call_static_method(&class_of(global), name, "()V", &[]).ok()?;
+        env.call_static_method(class_of(global), name, "()V", &[]).ok()?;
         Some(())
     });
 }
@@ -135,12 +136,12 @@ fn call_void(target: Target, name: &str) {
 struct AndroidPlatform;
 
 impl Platform for AndroidPlatform {
-    fn open_fd(&self, uri: &str) -> Option<i32> {
+    fn open_file(&self, uri: &str) -> Option<std::fs::File> {
         with_env(|env, c| {
             let uri = env.new_string(uri).ok()?;
             let fd = env
                 .call_static_method(
-                    &class_of(&c.platform),
+                    class_of(&c.platform),
                     "openAudio",
                     "(Ljava/lang/String;)I",
                     &[JValue::Object(&uri)],
@@ -148,18 +149,16 @@ impl Platform for AndroidPlatform {
                 .ok()?
                 .i()
                 .ok()?;
-            if fd >= 0 {
-                Some(fd)
-            } else {
-                None
-            }
+            // SAFETY: Platform.openAudio transfers sole ownership via detachFd,
+            // or returns -1. Wrap it before any further JNI call can fail.
+            unsafe { crate::fd::take_fd(fd) }.ok()
         })
     }
 
     fn query_tracks(&self) -> Option<String> {
         with_env(|env, c| {
             let value = env
-                .call_static_method(&class_of(&c.platform), "queryTracks", "()Ljava/lang/String;", &[])
+                .call_static_method(class_of(&c.platform), "queryTracks", "()Ljava/lang/String;", &[])
                 .ok()?;
             let object = value.l().ok()?;
             if object.is_null() {
@@ -173,7 +172,7 @@ impl Platform for AndroidPlatform {
 
     fn has_audio_permission(&self) -> bool {
         with_env(|env, c| {
-            env.call_static_method(&class_of(&c.platform), "hasAudioPermission", "()Z", &[])
+            env.call_static_method(class_of(&c.platform), "hasAudioPermission", "()Z", &[])
                 .ok()?
                 .z()
                 .ok()
@@ -186,7 +185,7 @@ impl Platform for AndroidPlatform {
     fn duration_ms(&self, uri: &str) -> u64 {
         with_env(|env, c| {
             let uri = env.new_string(uri).ok()?;
-            let value = env.call_static_method(&class_of(&c.platform), "durationMs",
+            let value = env.call_static_method(class_of(&c.platform), "durationMs",
                 "(Ljava/lang/String;)J", &[JValue::Object(&uri)]).ok()?.j().ok()?;
             Some(value.max(0) as u64)
         }).unwrap_or(0)
@@ -197,7 +196,7 @@ impl Platform for AndroidPlatform {
             let uri = env.new_string(uri).ok()?;
             let value = env
                 .call_static_method(
-                    &class_of(&c.platform),
+                    class_of(&c.platform),
                     "displayName",
                     "(Ljava/lang/String;)Ljava/lang/String;",
                     &[JValue::Object(&uri)],
@@ -218,7 +217,7 @@ impl Platform for AndroidPlatform {
             let title = env.new_string(title).ok()?;
             let artist = env.new_string(artist).ok()?;
             env.call_static_method(
-                &class_of(&c.service),
+                class_of(&c.service),
                 "show",
                 "(ILjava/lang/String;Ljava/lang/String;I)V",
                 &[

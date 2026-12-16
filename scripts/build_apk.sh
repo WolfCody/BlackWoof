@@ -38,7 +38,7 @@ export TZ=UTC
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 315532800)}"
 export SOURCE_DATE_EPOCH
 
-for tool in "$BT/aapt2" "$BT/d8" "$BT/zipalign" "$BT/apksigner" "$ANDROID_JAR" \
+for tool in "$BT/aapt2" "$BT/d8" "$BT/zipalign" "$BT/apksigner" "$BT/core-lambda-stubs.jar" "$ANDROID_JAR" \
             "$TOOLCHAIN/bin/aarch64-linux-android${MIN_SDK}-clang"; do
   [ -e "$tool" ] || { echo "ERROR: missing $tool"; exit 1; }
 done
@@ -72,9 +72,10 @@ build_dex() {
   mkdir -p "$dir/classes" "$dir/dex"
   local sources classes
   sources="$(find "$ROOT/java" "$OUT/generated" -name '*.java' | LC_ALL=C sort)"
+  # javac needs the SDK's lambda bootstrap declarations. Only d8's output is packaged.
   # shellcheck disable=SC2086
   javac -source 8 -target 8 -Xlint:-options -encoding UTF-8 \
-        -bootclasspath "$ANDROID_JAR" -d "$dir/classes" $sources
+        -bootclasspath "$BT/core-lambda-stubs.jar:$ANDROID_JAR" -d "$dir/classes" $sources
   classes="$(find "$dir/classes" -name '*.class' | LC_ALL=C sort)"
   # shellcheck disable=SC2086
   "$BT/d8" --release --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output "$dir/dex" $classes

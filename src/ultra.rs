@@ -287,6 +287,17 @@ impl Feeder {
         self.pieces(samples, |at, src| to_i24(&mut out[at * 3..(at + src.len()) * 3], src));
     }
 
+    /// # Safety
+    /// Same buffer contract as `fill_raw`. Never leave stale PCM after a callback panic.
+    pub unsafe fn fill_or_silence(&mut self, out: *mut c_void, frames: usize) {
+        let bytes = frames * self.channels * self.format.bytes();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.fill_raw(out, frames);
+        })).is_err() {
+            std::ptr::write_bytes(out.cast::<u8>(), 0, bytes);
+        }
+    }
+
     /// The audio callback body.
     ///
     /// # Safety
