@@ -1426,7 +1426,7 @@ mod tests {
         assert_eq!(r.samples.len(), 20_000 * 2);
         for (i, s) in r.samples.iter().enumerate() {
             let want = pcm_value(24, (i / 2) as u32, (i % 2) as u16);
-            assert_eq!(f64::from(*s) * 8_388_608.0, f64::from(want), "sample {i}");
+            assert_eq!((*s) * 8_388_608.0, f64::from(want), "sample {i}");
         }
     }
 

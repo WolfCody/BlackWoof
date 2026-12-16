@@ -910,7 +910,7 @@ mod tests {
 
     #[test]
     fn signed_32_bit_pcm_roundtrips_through_i32_without_losing_low_bits() {
-        let values = [i32::MIN, i32::MAX, -1, 0, 1, 0x1234_5678, -0x1234_567];
+        let values = [i32::MIN, i32::MAX, -1, 0, 1, 0x1234_5678, -0x0123_4567];
         let normalized: Vec<f64> = values.iter().map(|&v| f64::from(v) / 2_147_483_648.0).collect();
         let mut restored = vec![0i32; values.len()];
         to_i32(&mut restored, &normalized);
@@ -1082,15 +1082,15 @@ mod tests {
                 }
                 OutFormat::I32 => {
                     let got: Vec<f64> = raw[..n * 8].chunks_exact(4).map(|b| f64::from(i32::from_ne_bytes([b[0], b[1], b[2], b[3]])) / 2_147_483_648.0).collect();
-                    assert!(got.iter().zip(&data).all(|(g, d)| *g == f64::from(*d)));
+                    assert!(got.iter().zip(&data).all(|(g, d)| *g == *d));
                 }
                 OutFormat::I24 => {
                     let got: Vec<f64> = raw[..n * 6].chunks_exact(3).map(|b| f64::from(i32::from_le_bytes([b[0], b[1], b[2], if b[2] & 0x80 != 0 { 0xFF } else { 0 }])) / 8_388_608.0).collect();
-                    assert!(got.iter().zip(&data).all(|(g, d)| *g == f64::from(*d)));
+                    assert!(got.iter().zip(&data).all(|(g, d)| *g == *d));
                 }
                 OutFormat::I16 => {
                     let got: Vec<f64> = raw[..n * 4].chunks_exact(2).map(|b| f64::from(i16::from_ne_bytes([b[0], b[1]])) / 32_768.0).collect();
-                    assert!(got.iter().zip(&data).all(|(g, d)| *g == f64::from(*d)));
+                    assert!(got.iter().zip(&data).all(|(g, d)| *g == *d));
                 }
             }
         }
@@ -1238,7 +1238,7 @@ mod tests {
             self.attempts.push(*request);
             let exclusive_ok = request.exclusive
                 && !self.refuse_exclusive
-                && request.rate.map_or(true, |r| self.exclusive_rates.contains(&r))
+                && request.rate.is_none_or(|r| self.exclusive_rates.contains(&r))
                 && match request.format {
                     Some(OutFormat::I32) => self.int32_ok,
                     Some(f) => !self.strict_exclusive || f == self.native_format,
@@ -1557,7 +1557,7 @@ mod tests {
         (0..frames)
             .flat_map(|n| {
                 let v = 0.5 * (2.0 * PI * freq * n as f64 / rate).sin();
-                std::iter::repeat(v).take(channels)
+                std::iter::repeat_n(v, channels)
             })
             .collect()
     }
@@ -1715,7 +1715,7 @@ mod tests {
         r.process(&input, &mut out).unwrap();
         r.flush(&mut out).unwrap();
         let peak = out[2 * 2_000..out.len() - 2 * 2_000].iter().fold(0.0f64, |m, v| m.max(v.abs()));
-        assert!(peak < 0.0001, "alias at {:.1} dB", 20.0 * f64::from(peak).log10());
+        assert!(peak < 0.0001, "alias at {:.1} dB", 20.0 * peak.log10());
     }
 
     #[test]
@@ -1926,7 +1926,7 @@ mod tests {
         let c = captured.lock().unwrap();
         assert_eq!(c.format, Some(OutFormat::I32));
         assert_eq!(c.samples.len(), data.len(), "nothing lost, nothing added");
-        assert!(c.samples.iter().zip(&data).all(|(g, d)| *g == f64::from(*d)), "not bit-exact");
+        assert!(c.samples.iter().zip(&data).all(|(g, d)| *g == *d), "not bit-exact");
     }
 
     #[test]
@@ -1971,8 +1971,8 @@ mod tests {
         assert!(sink.transport_is_bit_perfect());
         assert!(sink.open.as_ref().unwrap().resample.is_none());
         sink.start().unwrap();
-        let data: Vec<f64> = (0..8192).map(|i| {
-            let value = (i as i32).wrapping_mul(0x1234_5679);
+        let data: Vec<f64> = (0i32..8192).map(|i| {
+            let value = i.wrapping_mul(0x1234_5679);
             f64::from(value) / 2_147_483_648.0
         }).collect();
         write_all(&mut sink, &data, 2);
@@ -2092,7 +2092,7 @@ mod tests {
         sink.close();
         let c = captured.lock().unwrap();
         assert_eq!(c.samples.len(), data.len(), "everything was played exactly once");
-        assert!(c.samples.iter().zip(&data).all(|(g, d)| *g == f64::from(*d)), "order kept across the pause");
+        assert!(c.samples.iter().zip(&data).all(|(g, d)| *g == *d), "order kept across the pause");
     }
 
     #[test]

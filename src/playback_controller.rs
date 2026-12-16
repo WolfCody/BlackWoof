@@ -62,9 +62,8 @@ const DUCK_GAIN: f32 = 0.3;
 pub trait Platform: Send + Sync {
     /// Opens `uri` for reading and returns the owned file. No raw descriptors leave JNI.
     fn open_file(&self, uri: &str) -> Option<File>;
-    /// One line per track: `id<TAB>title<TAB>artist<TAB>folder<TAB>duration_ms`.
-    /// `None` if the query failed.
-    fn query_tracks(&self) -> Option<String>;
+    /// One query on the library worker. `None` if any batch failed.
+    fn query_tracks(&self) -> Option<Vec<Track>>;
     fn has_audio_permission(&self) -> bool;
     fn display_name(&self, uri: &str) -> Option<String>;
     fn duration_ms(&self, _uri: &str) -> u64 { 0 }
@@ -889,7 +888,7 @@ impl Controller {
         let platform = Arc::clone(&self.platform);
         let worker = std::thread::Builder::new().name("bw-library".into()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                platform.query_tracks().map(|text| parse_tracks(&text))
+                platform.query_tracks()
             }));
             let permission = !matches!(&result, Ok(None)) || platform.has_audio_permission();
             let mut core = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1062,7 +1061,7 @@ impl Controller {
 }
 
 /// `id<TAB>title<TAB>artist<TAB>folder<TAB>duration_ms` (older three-field rows accepted).
-fn parse_tracks(text: &str) -> Vec<Track> {
+pub fn parse_tracks(text: &str) -> impl Iterator<Item = Track> + '_ {
     text.lines()
         .filter_map(|line| {
             let mut fields = line.splitn(5, '\t');
@@ -1083,7 +1082,6 @@ fn parse_tracks(text: &str) -> Vec<Track> {
                 duration_ms: fields.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
             })
         })
-        .collect()
 }
 
 fn strip_extension(name: &str) -> String {
@@ -1124,11 +1122,11 @@ mod tests {
             if self.refuse_open.load(Ordering::SeqCst) { return None; }
             Some(open_temp(&self.wav))
         }
-        fn query_tracks(&self) -> Option<String> {
+        fn query_tracks(&self) -> Option<Vec<Track>> {
             self.queries.fetch_add(1, Ordering::SeqCst);
             *self.query_thread.lock().unwrap() = Some(std::thread::current().id());
             let _gate = self.query_gate.lock().unwrap();
-            Some("1\tOne\tA\tMusic/Rock/\t34000\n2\tTwo\tB\tMusic/Other/\t34000\n".to_string())
+            Some(parse_tracks("1\tOne\tA\tMusic/Rock/\t34000\n2\tTwo\tB\tMusic/Other/\t34000\n").collect())
         }
         fn has_audio_permission(&self) -> bool {
             true
@@ -1399,6 +1397,19 @@ mod tests {
         assert_eq!(c.core().current.as_ref().unwrap().uri, "content://test/chosen");
         assert_eq!(p.opens.load(Ordering::SeqCst), opens + 1);
         c.shutdown();
+    }
+
+    #[test]
+    fn library_batches_preserve_order_complete_rows_and_duplicate_names() {
+        let rows = [
+            "1\tВолк\t<unknown>\tMusic/Rock/\t65000\n",
+            "2\tВолк\tDzek\tMusic/Other/\t70000\n3\tSong\tArtist\n",
+        ];
+        let batched: Vec<_> = rows.iter().flat_map(|s| parse_tracks(s)).collect();
+        assert_eq!(batched, parse_tracks(&rows.concat()).collect::<Vec<_>>());
+        assert_eq!(batched.len(), 3);
+        assert_eq!(batched[1].folder, "Music/Other");
+        assert_eq!(batched[0].artist, "");
     }
 
     #[test]

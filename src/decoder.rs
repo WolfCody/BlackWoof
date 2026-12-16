@@ -677,7 +677,7 @@ mod tests {
         let scale = f64::from(1u32 << 23);
         for (i, s) in samples.iter().enumerate() {
             let want = pcm_value(24, 5_000 + (i / 2) as u32, (i % 2) as u16);
-            assert_eq!(f64::from(*s) * scale, f64::from(want), "sample {i}");
+            assert_eq!((*s) * scale, f64::from(want), "sample {i}");
         }
     }
 
@@ -949,7 +949,7 @@ mod tests {
             for (i, (s, r)) in samples.iter().zip(reference.chunks_exact(4)).enumerate() {
                 let want = i32::from_le_bytes([r[0], r[1], r[2], r[3]]);
                 // Exact: a power-of-two scaling of a value that fits in the mantissa.
-                let got = f64::from(*s) * 2_147_483_648.0;
+                let got = (*s) * 2_147_483_648.0;
                 assert_eq!(got, f64::from(want), "{name}: sample {i} differs");
             }
             checked += 1;

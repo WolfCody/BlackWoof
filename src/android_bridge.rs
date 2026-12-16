@@ -155,18 +155,30 @@ impl Platform for AndroidPlatform {
         })
     }
 
-    fn query_tracks(&self) -> Option<String> {
+    fn query_tracks(&self) -> Option<Vec<crate::playlist::Track>> {
         with_env(|env, c| {
-            let value = env
-                .call_static_method(class_of(&c.platform), "queryTracks", "()Ljava/lang/String;", &[])
-                .ok()?;
-            let object = value.l().ok()?;
-            if object.is_null() {
-                return None;
-            }
-            let text = JString::from(object);
-            let text: String = env.get_string(&text).ok()?.into();
-            Some(text)
+            let platform = class_of(&c.platform);
+            let cursor = env.call_static_method(platform, "queryTracks",
+                "()Landroid/database/Cursor;", &[]).ok()?.l().ok()?;
+            if cursor.is_null() { return None; }
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut tracks = Vec::new();
+                loop {
+                    let batch = env.call_static_method(platform, "readTracks",
+                        "(Landroid/database/Cursor;)Ljava/lang/String;",
+                        &[JValue::Object(&cursor)]).ok()?.l().ok()?;
+                    if batch.is_null() { return None; }
+                    // An attached native thread has no per-batch JNI return boundary.
+                    let batch = env.auto_local(JString::from(batch));
+                    let text: String = env.get_string(&batch).ok()?.into();
+                    if text.is_empty() { return Some(tracks); }
+                    tracks.extend(crate::playback_controller::parse_tracks(&text));
+                }
+            }));
+            // A pending Java exception would prevent calling Cursor.close().
+            if env.exception_check().unwrap_or(false) { let _ = env.exception_clear(); }
+            let _ = env.call_method(&cursor, "close", "()V", &[]);
+            result.ok().flatten()
         })
     }
 

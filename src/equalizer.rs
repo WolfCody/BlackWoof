@@ -518,7 +518,7 @@ mod tests {
         let mut eq = Equalizer::new(control(true, gains), 44_100, 1);
         let mut data = sine(80.0, 44_100.0, 44_100, 0.5);
         eq.process(&mut data);
-        let got = db(f64::from(peak_after(&data, 20_000)) / 0.5);
+        let got = db(peak_after(&data, 20_000) / 0.5);
         assert!((got + 6.0).abs() < 1.0, "80 Hz should be about -6 dB, got {got}");
     }
 
@@ -529,11 +529,11 @@ mod tests {
         let mut eq = Equalizer::new(control(true, gains), 44_100, 1);
         let mut data = sine(5_000.0, 44_100.0, 44_100, 0.5);
         eq.process(&mut data);
-        let got = db(f64::from(peak_after(&data, 8_000)) / 0.5);
+        let got = db(peak_after(&data, 8_000) / 0.5);
         assert!(got.abs() < 0.3, "5 kHz far from the cut should stay put, got {got}");
         let mut at_band = sine(250.0, 44_100.0, 44_100, 0.5);
         Equalizer::new(control(true, gains), 44_100, 1).process(&mut at_band);
-        let got = db(f64::from(peak_after(&at_band, 20_000)) / 0.5);
+        let got = db(peak_after(&at_band, 20_000) / 0.5);
         assert!((got + 6.0).abs() < 0.3, "250 Hz should be -6 dB, got {got}");
     }
 
