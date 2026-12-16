@@ -11,7 +11,7 @@
 use std::fs::File;
 use std::io::ErrorKind as IoKind;
 
-use symphonia::core::audio::{conv::ConvertibleSample, GenericAudioBufferRef};
+use symphonia::core::audio::{conv::ConvertibleSample, sample::Sample, Audio, AudioBuffer, GenericAudioBufferRef};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::common::Limit;
@@ -94,12 +94,29 @@ impl Pcm for f64 {
     }
 }
 
+// The layout was checked before dispatch. Fuse conversion, optional float cleanup
+// and interleaving. Vec::extend initializes the output once, without a zeroing pass.
+fn append_planes<S: Sample, T>(buf: &AudioBuffer<S>, out: &mut Vec<T>, convert: impl Fn(S) -> T) {
+    let Some(left) = buf.plane(0) else { return; };
+    if let Some(right) = buf.plane(1) {
+        out.extend(left.iter().zip(right).flat_map(|(&l, &r)| [convert(l), convert(r)]));
+    } else {
+        out.extend(left.iter().copied().map(convert));
+    }
+}
+
 fn append_pcm<T: Pcm>(buf: GenericAudioBufferRef<'_>, out: &mut Vec<T>) {
-    let start = out.len();
-    out.resize(start + buf.samples_interleaved(), T::MID);
-    buf.copy_to_slice_interleaved(&mut out[start..]);
-    if matches!(buf, GenericAudioBufferRef::F32(_) | GenericAudioBufferRef::F64(_)) {
-        for sample in &mut out[start..] { *sample = sample.clean_float(); }
+    use GenericAudioBufferRef::*;
+    match buf {
+        F32(b) => append_planes(b, out, |s| T::from_sample(s).clean_float()),
+        F64(b) => append_planes(b, out, |s| T::from_sample(s).clean_float()),
+        S16(b) => append_planes(b, out, T::from_sample),
+        S32(b) => append_planes(b, out, T::from_sample),
+        _ => {
+            let start = out.len();
+            out.resize(start + buf.samples_interleaved(), T::MID);
+            buf.copy_to_slice_interleaved(&mut out[start..]);
+        }
     }
 }
 
@@ -357,6 +374,9 @@ impl Decoder {
                     let spec = buf.spec();
                     let rate = spec.rate();
                     let channels = spec.channels().count() as u32;
+                    if buf.num_planes() != channels as usize {
+                        return Err(Error::new(ErrorKind::Corrupt));
+                    }
                     if self.info.sample_rate == 0 {
                         let rate_ok = (MIN_RATE..=MAX_RATE).contains(&rate);
                         if !rate_ok || channels == 0 || channels > MAX_CHANNELS {
