@@ -21,7 +21,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'workflow_dispatch'
+      (github.event.workflow_run.event == 'workflow_dispatch' || github.event.workflow_run.event == 'workflow_run')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -35,7 +35,17 @@ jobs:
       TAG: v1.0.0-rc3
       CERT_SHA256: 62392dce02d26d08ebb797ca7c43b4b2ed20609d908527d80c19a31180f099bd
     steps:
+      - name: Check a signed build actually ran
+        id: signed
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" > "$RUNNER_TEMP/jobs.json"
+          if jq -e '.jobs | any(.name == "build-and-sign" and .conclusion == "success")' "$RUNNER_TEMP/jobs.json" >/dev/null; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Verify exact main commit, full CI and official artifact
+        if: steps.signed.outputs.proceed == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -54,6 +64,7 @@ jobs:
           test "${signers[0],,}" = "$CERT_SHA256"
           "$bt/aapt2" dump badging BlackWoof-official.apk | grep -E "^package: name='com\.dzekiwolf\.blackwoof' versionCode='7' versionName='1\.0\.0-rc3'"
       - name: Publish exact signed artifact as prerelease
+        if: steps.signed.outputs.proceed == 'true'
         shell: bash
         run: |
           set -euo pipefail
