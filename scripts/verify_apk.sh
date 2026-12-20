@@ -31,13 +31,14 @@ PERM_NAMES="$(sed -n "s/^uses-permission[a-z0-9-]*: name='\([^']*\)'.*/\1/p" <<<
 EXPECTED_PERMS="android.permission.FOREGROUND_SERVICE
 android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK
 android.permission.READ_EXTERNAL_STORAGE
-android.permission.READ_MEDIA_AUDIO"
+android.permission.READ_MEDIA_AUDIO
+android.permission.WRITE_EXTERNAL_STORAGE"
 if [ "$PERM_NAMES" != "$EXPECTED_PERMS" ]; then
   echo "found:    $(tr '\n' ' ' <<<"$PERM_NAMES")"
   echo "expected: $(tr '\n' ' ' <<<"$EXPECTED_PERMS")"
   fail "requested permissions differ from the allowed set"
 fi
-ok "permissions: foreground service + local audio read; no INTERNET"
+ok "permissions: foreground service + local audio read + API 28-only write; no INTERNET"
 
 # --- badging: SDK levels and ABI ------------------------------------------------------------
 BADGING="$("$BT/aapt2" dump badging "$APK")"
@@ -103,10 +104,10 @@ grep -q '^libaaudio.so$' <<<"$NEEDED" || fail "libaaudio.so is not linked"
 ok "dependencies are limited to libaaudio, libc, libm, libdl"
 
 EXPORTS="$("$NM" -D --defined-only "$SO" | awk '{ print $3 }' | grep "^$JNI_PREFIX" | sort || true)"
-for name in nativeApiVersion nativeInit nativeClick nativeScreen nativeItem nativeItemCount nativeCommand nativeFocus nativePermissionResult nativeOpenExternal nativeServiceReady nativeSave nativeShutdown nativeSearch nativeProgress nativeSeek; do
+for name in nativeApiVersion nativeInit nativeClick nativeScreen nativeItem nativeItemCount nativeCommand nativeFocus nativePermissionResult nativeOpenExternal nativeServiceReady nativeSave nativeShutdown nativeSearch nativeProgress nativeSeek nativeTrackDeleted; do
   grep -qx "$JNI_PREFIX$name" <<<"$EXPORTS" || fail "missing JNI export: $name"
 done
-ok "all 16 JNI exports are present"
+ok "all 17 JNI exports are present"
 ALL_DEFINED="$("$NM" -D --defined-only "$SO" | awk '{ print $3 }')"
 grep -qx 'JNI_OnLoad' <<<"$ALL_DEFINED" || fail "missing JNI_OnLoad (Rust to Java callbacks)"
 ok "JNI_OnLoad is present"

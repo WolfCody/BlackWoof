@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Four permissions, nothing else, never INTERNET: scripts/verify_apk.sh enforces this exact set.
+<!-- Five permissions, nothing else, never INTERNET: scripts/verify_apk.sh enforces this exact set.
      FOREGROUND_SERVICE(+_MEDIA_PLAYBACK): the service that keeps playback alive.
      READ_MEDIA_AUDIO (API 33+) / READ_EXTERNAL_STORAGE (API 28-32): asked on normal first launch
-     or explicit library access. No scan until Music opens. minSdk/targetSdk/version are passed to aapt2 by build_apk.sh. -->
+     or explicit library access. WRITE_EXTERNAL_STORAGE only on API 28, only when deleting. No scan until Music opens. minSdk/targetSdk/version are passed to aapt2 by build_apk.sh. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.dzekiwolf.blackwoof">
 
@@ -12,6 +12,8 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
 
     <application
         android:name=".BlackWoofApplication"
@@ -30,7 +32,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <!-- Open audio files with BLACK WOOF. Only formats the decoder really handles
-                 (MP3, FLAC, WAV, OGG Vorbis). The file is never passed on to another app. -->
+                 (MP3, FLAC, WAV, OGG Vorbis). Sharing is explicit and uses a temporary read-only URI grant. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

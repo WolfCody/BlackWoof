@@ -7,7 +7,7 @@ import java.util.concurrent.TimeUnit;
 /** JNI entry points of libblackwoof.so. All decisions live in Rust; these only carry input. */
 final class Native {
     /** Must match API_VERSION in src/android_bridge.rs. */
-    static final int API_VERSION = 9;
+    static final int API_VERSION = 10;
 
     static final boolean SIGNATURE_OK = Platform.verifyOfficialSigner();
     static final boolean LOADED;
@@ -100,4 +100,5 @@ final class Native {
     static native int nativeSearch(String query);
     static native String nativeProgress();
     static native int nativeSeek(String uri, int fraction);
+    static native int nativeTrackDeleted(String uri, String alias);
 }

@@ -1,6 +1,12 @@
 package com.dzekiwolf.blackwoof;
 
 import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.IntentSender;
+import android.os.Build;
+import android.os.SystemClock;
+import android.widget.ScrollView;
+import android.widget.Toast;
 import android.widget.EditText;
 import android.widget.SeekBar;
 import android.graphics.Canvas;
@@ -41,6 +47,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MainActivity extends Activity {
     private static final int REQUEST_AUDIO = 1;
     private static final int REQUEST_OPEN_FILE = 2;
+    private static final int REQUEST_DELETE_SYSTEM = 3;
+    private static final int REQUEST_DELETE_RECOVERABLE = 4;
+    private static final int REQUEST_DELETE_LEGACY_WRITE = 5;
+    private static final long DELETE_TAP_WINDOW_MS = 5000;
     private static final int GRAY = 0xFFB0B0B0;
     private static final int RED = 0xFFFF3B30;
 
@@ -51,7 +61,30 @@ public final class MainActivity extends Activity {
     private static boolean startupPermissionConsidered;
     private boolean audioPermissionPending;
 
+    private LinearLayout outer;
     private LinearLayout host;
+    private ScrollView playerScroll;
+    private boolean scrollPlayer;
+    private TextView deleteButton;
+    private String actionUri = "";
+    private boolean actionEnglish;
+    private int deleteTaps;
+    private long lastDeleteTap;
+    private final Runnable expireDelete = () -> resetDeleteTaps();
+    // Main-looper state. Retain across rotation or a temporary system confirmation.
+    private static Deletion pendingDeletion;
+
+    private static final class Deletion {
+        final Uri original;
+        final boolean english;
+        Uri media;
+        String alias = "";
+        int request;
+        Deletion(Uri original, boolean english) {
+            this.original = original;
+            this.english = english;
+        }
+    }
     private ListView list;
     private boolean onLibrary;
     private String lastScreen;
@@ -95,7 +128,8 @@ public final class MainActivity extends Activity {
             Native.nativeInit(getFilesDir().getAbsolutePath());
         }
 
-        LinearLayout outer = new LinearLayout(this);
+        outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
         outer.setBackgroundColor(Color.BLACK);
         outer.setFitsSystemWindows(true);
         host = new LinearLayout(this);
@@ -106,11 +140,37 @@ public final class MainActivity extends Activity {
         outer.addView(host, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(outer);
+        if (savedInstanceState != null && pendingDeletion == null) {
+            String uri = savedInstanceState.getString("delete.uri");
+            int request = savedInstanceState.getInt("delete.request", 0);
+            if (uri != null && (request == REQUEST_DELETE_SYSTEM
+                    || request == REQUEST_DELETE_RECOVERABLE || request == REQUEST_DELETE_LEGACY_WRITE)) {
+                Deletion d = new Deletion(Uri.parse(uri), savedInstanceState.getBoolean("delete.en"));
+                String media = savedInstanceState.getString("delete.media");
+                d.media = media == null ? null : Uri.parse(media);
+                d.alias = savedInstanceState.getString("delete.alias", "");
+                d.request = request;
+                pendingDeletion = d;
+            }
+        }
 
         if (savedInstanceState == null) {
             handleIntent(getIntent());
         }
         // onResume renders the first visible frame.
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        Deletion d = pendingDeletion;
+        if (d != null && d.request != 0) {
+            out.putString("delete.uri", d.original.toString());
+            out.putString("delete.media", d.media == null ? null : d.media.toString());
+            out.putString("delete.alias", d.alias);
+            out.putBoolean("delete.en", d.english);
+            out.putInt("delete.request", d.request);
+        }
     }
 
     @Override
@@ -136,6 +196,7 @@ public final class MainActivity extends Activity {
             PlayerService.visibilityChanged();
         }
         uiHandler.removeCallbacks(progressTick);
+        resetDeleteTaps();
         dragging = false;
         super.onPause();
     }
@@ -152,6 +213,16 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_DELETE_LEGACY_WRITE) {
+            Deletion d = pendingDeletion;
+            if (d != null && d.request == requestCode) {
+                d.request = 0;
+                if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                    performDeletion(getApplicationContext(), d, true);
+                } else finishDeletion(getApplicationContext(), d, false, true);
+            }
+            return;
+        }
         if (requestCode == REQUEST_AUDIO) {
             audioPermissionPending = false;
             if (!Native.LOADED) return;
@@ -166,18 +237,21 @@ public final class MainActivity extends Activity {
         if (intent == null || !Native.LOADED || !Intent.ACTION_VIEW.equals(intent.getAction())) {
             return;
         }
-        openAudioUri(intent.getData());
+        openAudioUri(intent.getData(), intent.getFlags());
     }
 
     /** Both the picker and ACTION_VIEW use the same Rust playback entry point. */
-    private void openAudioUri(Uri uri) {
+    private void openAudioUri(Uri uri, int flags) {
         if (!Native.LOADED || uri == null || !"content".equals(uri.getScheme())) {
             return;
         }
         final Context app = getApplicationContext();
         dispatch(() -> {
             try {
-                app.getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                int grants = flags & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                if ((grants & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0) {
+                    app.getContentResolver().takePersistableUriPermission(uri, grants);
+                }
             } catch (Exception e) {
                 // Providers may grant access only for the current session.
             }
@@ -195,7 +269,7 @@ public final class MainActivity extends Activity {
                 "audio/*", "application/ogg"
         });
         picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         // Only locally available documents when the provider honors this flag.
         picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
         try {
@@ -210,9 +284,198 @@ public final class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_OPEN_FILE && resultCode == RESULT_OK && data != null) {
-            openAudioUri(data.getData());
+            openAudioUri(data.getData(), data.getFlags());
+        } else if (requestCode == REQUEST_DELETE_SYSTEM || requestCode == REQUEST_DELETE_RECOVERABLE) {
+            Deletion d = pendingDeletion;
+            if (d == null || d.request != requestCode) return;
+            d.request = 0;
+            Context app = getApplicationContext();
+            if (resultCode != RESULT_OK) {
+                finishDeletion(app, d, false, true);
+            } else if (requestCode == REQUEST_DELETE_SYSTEM) {
+                // API 30+ RESULT_OK means the system completed the delete, not merely granted access.
+                Native.control(() -> finishDeletion(app, d, true, false));
+            } else {
+                // Android 10 returned permission; the original delete must actually be retried.
+                performDeletion(app, d, true);
+            }
         }
         // Cancellation intentionally leaves the library and current playback untouched.
+    }
+
+    private static String words(boolean english, String ru, String en) {
+        return english ? en : ru;
+    }
+
+    private boolean isCurrentTrack(String expected) {
+        String raw = Native.LOADED ? Native.nativeProgress() : null;
+        String[] parts = raw == null ? new String[0] : raw.split("\\|", 6);
+        return current == this && parts.length == 6 && expected.equals(parts[5]);
+    }
+
+    private void resetDeleteTaps() {
+        deleteTaps = 0;
+        lastDeleteTap = 0;
+        uiHandler.removeCallbacks(expireDelete);
+        updateDeleteLabel();
+    }
+
+    private void updateDeleteLabel() {
+        if (deleteButton == null) return;
+        String label = words(actionEnglish, "УДАЛИТЬ", "DELETE");
+        deleteButton.setText("[ " + label + (deleteTaps == 0 ? "" : " " + deleteTaps + "/3") + " ]");
+    }
+
+    private void shareTrack(final String uri, final boolean english) {
+        resetDeleteTaps();
+        if (!isCurrentTrack(uri)) { render(); return; }
+        final Context app = getApplicationContext();
+        // getType can be a slow provider call. No file buffering, encoding or copying.
+        Native.control(() -> {
+            try {
+                Intent chooser = TrackActions.share(app, Uri.parse(uri));
+                main.post(() -> {
+                    MainActivity activity = current;
+                    if (activity == null || !activity.isCurrentTrack(uri)) return;
+                    try { activity.startActivity(chooser); }
+                    catch (RuntimeException e) {
+                        Toast.makeText(app, words(english, "Не удалось поделиться файлом",
+                                "Unable to share file"), Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (RuntimeException e) {
+                main.post(() -> Toast.makeText(app, words(english, "Файл недоступен",
+                        "File unavailable"), Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private void tapDelete(String uri, boolean english) {
+        if (pendingDeletion != null || !isCurrentTrack(uri)) {
+            resetDeleteTaps();
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastDeleteTap > DELETE_TAP_WINDOW_MS) resetDeleteTaps();
+        lastDeleteTap = now;
+        if (++deleteTaps < 3) {
+            updateDeleteLabel();
+            uiHandler.removeCallbacks(expireDelete);
+            uiHandler.postDelayed(expireDelete, DELETE_TAP_WINDOW_MS);
+            return;
+        }
+        resetDeleteTaps();
+        Deletion d = new Deletion(Uri.parse(uri), english);
+        pendingDeletion = d;
+        performDeletion(getApplicationContext(), d, false);
+    }
+
+    private static void performDeletion(Context app, Deletion d, boolean authorized) {
+        Native.control(() -> {
+            try {
+                if (!authorized) {
+                    d.media = TrackActions.mediaUri(app, d.original);
+                    d.alias = TrackActions.libraryAlias(d.media);
+                }
+                if (d.media == null) {
+                    finishDeletion(app, d, TrackActions.deleteDocument(app, d.original), false);
+                } else if (Build.VERSION.SDK_INT >= 30) {
+                    launchDeleteRequest(app, d, TrackActions.systemDelete(app, d.media), REQUEST_DELETE_SYSTEM);
+                } else if (Build.VERSION.SDK_INT == 28 && app.checkSelfPermission(
+                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                    main.post(() -> {
+                        MainActivity activity = current;
+                        if (activity == null || authorized) { finishDeletion(app, d, false, false); return; }
+                        d.request = REQUEST_DELETE_LEGACY_WRITE;
+                        activity.requestPermissions(new String[] { android.Manifest.permission.WRITE_EXTERNAL_STORAGE },
+                                REQUEST_DELETE_LEGACY_WRITE);
+                    });
+                } else {
+                    try {
+                        finishDeletion(app, d, TrackActions.deleteMedia(app, d.media), false);
+                    } catch (SecurityException e) {
+                        PendingIntent request = authorized ? null : TrackActions.recoverableDelete(e);
+                        if (request == null) finishDeletion(app, d, false, false);
+                        else launchDeleteRequest(app, d, request, REQUEST_DELETE_RECOVERABLE);
+                    }
+                }
+            } catch (Exception e) {
+                finishDeletion(app, d, false, false);
+            }
+        });
+    }
+
+    private static void launchDeleteRequest(Context app, Deletion d, PendingIntent request, int code) {
+        main.post(() -> {
+            MainActivity activity = current;
+            if (activity == null || pendingDeletion != d) { finishDeletion(app, d, false, true); return; }
+            try {
+                d.request = code;
+                activity.startIntentSenderForResult(request.getIntentSender(), code, null, 0, 0, 0);
+            } catch (IntentSender.SendIntentException | RuntimeException e) {
+                finishDeletion(app, d, false, false);
+            }
+        });
+    }
+
+    /** Success is reported only after actual deletion. Native work stays off the UI looper. */
+    private static void finishDeletion(Context app, Deletion d, boolean deleted, boolean cancelled) {
+        if (deleted) Native.nativeTrackDeleted(d.original.toString(), d.alias);
+        main.post(() -> {
+            if (pendingDeletion == d) pendingDeletion = null;
+            Toast.makeText(app, deleted
+                    ? words(d.english, "Трек удалён с устройства", "Track deleted from device")
+                    : cancelled ? words(d.english, "Удаление отменено", "Deletion cancelled")
+                    : words(d.english, "Не удалось удалить файл: нет доступа или файл недоступен",
+                        "Unable to delete: access denied or file unavailable"), Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    private void addTrackActions(String uri, boolean english, int color) {
+        actionEnglish = english;
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        TextView share = label(words(english, "[ ПОДЕЛИТЬСЯ ]", "[ SHARE ]"), color);
+        deleteButton = label("", color);
+        updateDeleteLabel();
+        for (TextView button : new TextView[] { share, deleteButton }) {
+            button.setMinHeight(dp(48));
+            button.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            button.setSingleLine(true);
+            button.setAutoSizeTextTypeUniformWithConfiguration(11, 16, 1, TypedValue.COMPLEX_UNIT_SP);
+            button.setClickable(true);
+            row.addView(button, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        share.setOnClickListener(v -> shareTrack(uri, english));
+        deleteButton.setOnClickListener(v -> tapDelete(uri, english));
+        host.addView(row);
+        TextView help = label(words(english, "Поделиться файлом • Удалить с устройства: 3 нажатия подряд",
+                "Share file • Delete from device: tap 3 times"), color);
+        help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        help.setGravity(Gravity.END);
+        host.addView(help);
+    }
+
+    /** Extra controls must not push the player off small screens or large font settings. */
+    private void configurePlayerScroll(boolean player) {
+        if (scrollPlayer == player) return;
+        scrollPlayer = player;
+        if (host.getParent() instanceof ViewGroup) ((ViewGroup) host.getParent()).removeView(host);
+        outer.removeAllViews();
+        if (player) {
+            playerScroll = new ScrollView(this);
+            playerScroll.setFillViewport(true);
+            playerScroll.setVerticalScrollBarEnabled(false);
+            playerScroll.addView(host, new ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            outer.addView(playerScroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            playerScroll = null;
+            outer.addView(host, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
     }
 
     private void click(int id) {
@@ -304,6 +567,7 @@ public final class MainActivity extends Activity {
         String[] lines = screen.split("\n");
         int color = GRAY;
         String nextKey = "";
+        String nextActionUri = "";
         onLibrary = false;
         for (String line : lines) {
             if (line.startsWith("S|")) {
@@ -312,6 +576,9 @@ public final class MainActivity extends Activity {
                 onLibrary = line.endsWith("library");
             } else if (line.startsWith("V|")) {
                 nextKey = line.substring(2);
+            } else if (line.startsWith("X|")) {
+                String[] parts = line.split("\\|", 3);
+                if (parts.length == 3) nextActionUri = parts[2];
             }
         }
         int first = 0;
@@ -329,6 +596,10 @@ public final class MainActivity extends Activity {
             draft = null;
             searchFocused = false;
         }
+        if (!nextActionUri.equals(actionUri)) resetDeleteTaps();
+        actionUri = nextActionUri;
+        deleteButton = null;
+        configurePlayerScroll("player".equals(nextKey));
         lastScreen = screen;
         screenKey = nextKey;
         uiHandler.removeCallbacks(progressTick);
@@ -381,6 +652,9 @@ public final class MainActivity extends Activity {
                     addSearch(parts[1], keepDraft ? draft : appliedQuery, color,
                             keepDraft && searchFocused, cursor);
                 }
+            } else if (line.startsWith("X|")) {
+                String[] parts = line.split("\\|", 3);
+                if (parts.length == 3) addTrackActions(parts[2], "en".equals(parts[1]), color);
             } else if (line.startsWith("P|")) {
                 addProgress(color);
             } else if (line.startsWith("LIST|")) {

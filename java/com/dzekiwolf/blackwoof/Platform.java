@@ -107,9 +107,17 @@ final class Platform {
                             MediaStore.Audio.Media.TITLE,
                             MediaStore.Audio.Media.ARTIST,
                             Build.VERSION.SDK_INT >= 29 ? "relative_path" : "_data",
-                            MediaStore.Audio.Media.DURATION },
-                    MediaStore.Audio.Media.IS_MUSIC + " != 0",
-                    null,
+                            MediaStore.Audio.Media.DURATION,
+                            MediaStore.Audio.Media.DISPLAY_NAME },
+                    // FLAC and other supported audio may not be classified as music by
+                    // OEM MediaStore scanners. Keep music plus recognized audio files.
+                    "(" + MediaStore.Audio.Media.IS_MUSIC + " != 0 OR "
+                            + MediaStore.Audio.Media.DISPLAY_NAME + " LIKE ? OR "
+                            + MediaStore.Audio.Media.DISPLAY_NAME + " LIKE ? OR "
+                            + MediaStore.Audio.Media.DISPLAY_NAME + " LIKE ? OR "
+                            + MediaStore.Audio.Media.DISPLAY_NAME + " LIKE ? OR "
+                            + MediaStore.Audio.Media.MIME_TYPE + " IN (?,?))",
+                    new String[] { "%.flac", "%.mp3", "%.wav", "%.ogg", "audio/flac", "audio/x-flac" },
                     MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC");
         } catch (Exception e) {
             return null;
@@ -125,7 +133,8 @@ final class Platform {
                         .append(clean(cursor.getString(1))).append('\t')
                         .append(clean(cursor.getString(2))).append('\t')
                         .append(clean(folder(cursor.getString(3)))).append('\t')
-                        .append(Math.max(0L, cursor.getLong(4))).append('\n');
+                        .append(Math.max(0L, cursor.getLong(4))).append('\t')
+                        .append(clean(cursor.getString(5))).append('\n');
             }
             return out.toString();
         } catch (Exception e) {

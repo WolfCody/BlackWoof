@@ -11,6 +11,8 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub folder: String,
+    /// Original MediaStore display filename, independent of embedded tags.
+    pub file_name: String,
     pub duration_ms: u64,
 }
 
@@ -122,6 +124,16 @@ impl Playlist {
         self.tracks = tracks;
         let current = current_uri.and_then(|u| self.tracks.iter().position(|t| t.uri == u));
         self.rebuild_order(current);
+    }
+
+    /// Remove the exact confirmed URI and optional MediaStore alias. Rebuild the index
+    /// without selecting a different track or retaining recovered tags for the removed row.
+    pub fn remove_uris(&mut self, uri: &str, alias: &str) {
+        if !self.tracks.iter().any(|t| t.uri == uri || t.uri == alias) { return; }
+        let current = self.current().map(|t| t.uri.clone());
+        let old = std::mem::take(&mut self.tracks);
+        let tracks = old.into_iter().filter(|t| t.uri != uri && t.uri != alias).collect();
+        self.set_tracks(tracks, current.as_deref());
     }
 
     /// Makes the track at `index` (index in the list) the current one.
