@@ -1,4 +1,4 @@
-name: Publish verified RC3
+name: Publish verified 1.0.1
 
 # Only the already verified, official main-branch build can publish this
 # specific release. No secrets or code from the triggering run are executed.
@@ -11,7 +11,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: blackwoof-publish-v1.0.0-rc3
+  group: blackwoof-publish-v1.0.1
   cancel-in-progress: false
 
 jobs:
@@ -32,7 +32,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
       RUN_ID: ${{ github.event.workflow_run.id }}
-      TAG: v1.0.0-rc3
+      TAG: v1.0.1
       CERT_SHA256: 62392dce02d26d08ebb797ca7c43b4b2ed20609d908527d80c19a31180f099bd
     steps:
       - name: Check a signed build actually ran
@@ -62,8 +62,8 @@ jobs:
           mapfile -t signers < <(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]+)$/\1/p' <<<"$report")
           test "${#signers[@]}" -eq 1
           test "${signers[0],,}" = "$CERT_SHA256"
-          "$bt/aapt2" dump badging BlackWoof-official.apk | grep -E "^package: name='com\.dzekiwolf\.blackwoof' versionCode='7' versionName='1\.0\.0-rc3'"
-      - name: Publish exact signed artifact as prerelease
+          "$bt/aapt2" dump badging BlackWoof-official.apk | grep -E "^package: name='com\.dzekiwolf\.blackwoof' versionCode='8' versionName='1\.0\.1'"
+      - name: Publish exact signed artifact as release
         if: steps.signed.outputs.proceed == 'true'
         shell: bash
         run: |
@@ -73,16 +73,15 @@ jobs:
             exit 0
           fi
           cat > release-notes.md <<'NOTES'
-          BLACK WOOF 1.0.0 RC3 — offline music player.
+          BLACK WOOF 1.0.1 для Android
 
-          - Share the current audio file and permanently delete it from device storage (three taps and Android confirmation when required).
-          - FLAC discovery includes files not classified as music; search supports original filenames even when tags differ.
-          - Gaming/Lite: rate-scaled decode batches and a shared-buffer capacity hint, with the original default as fallback.
-          - ULTRA HD processing, checksum and precision unchanged; playback modes remain mutually exclusive.
-          - Keep the pinned official signing certificate for in-place updates.
+          - «Поделиться» и «Удалить» теперь справа вверху в разделе «Звук». На главном экране их больше нет. Подсказка убрана.
+          - Для удаления файла с устройства нажмите «Удалить» три раза подряд. Смена трека, другое действие или пауза дольше пяти секунд сбрасывают счётчик. Android может дополнительно запросить подтверждение.
+          - При обновлении тегов плеер откладывает пересчёт скрытых результатов поиска до открытия «Музыки». Сохранён поиск FLAC по исходному имени файла.
+          - Обработка звука ULTRA HD не менялась. Расход батареи на физическом устройстве пока не измерялся.
 
-          Release candidate; device-specific battery savings and Android file-provider behavior still require physical-device testing.
+          APK подписан официальным ключом. Для обновления с официальной RC3 удалять приложение не нужно.
           NOTES
           printf '\nSource: %s\nVerified signing run: https://github.com/%s/actions/runs/%s\n' "$SOURCE_SHA" "$GH_REPO" "$RUN_ID" >> release-notes.md
-          gh release create "$TAG" signed/BlackWoof-official.apk signed/BlackWoof-official.apk.sha256 --target "$SOURCE_SHA" --title "BLACK WOOF 1.0.0 RC3" --notes-file release-notes.md --prerelease
+          gh release create "$TAG" signed/BlackWoof-official.apk signed/BlackWoof-official.apk.sha256 --target "$SOURCE_SHA" --title "фикс финал" --notes-file release-notes.md --latest
           gh release view "$TAG" --json url,isPrerelease,assets

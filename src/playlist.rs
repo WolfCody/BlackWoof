@@ -73,8 +73,13 @@ impl Playlist {
 
     /// Correct metadata for a known URI without rebuilding shuffle order or selecting a row.
     pub fn update_tags(&mut self, uri: &str, title: Option<&str>, artist: Option<&str>) -> bool {
-        let Some(track) = self.tracks.iter_mut().find(|t| t.uri == uri) else { return false; };
         if title.is_none() && artist.is_none() { return false; }
+        // Usually the selected track. A late decoder callback may refer to an older row.
+        let index = self.current_index()
+            .filter(|&i| self.tracks.get(i).is_some_and(|track| track.uri == uri))
+            .or_else(|| self.tracks.iter().position(|track| track.uri == uri));
+        let Some(index) = index else { return false; };
+        let track = &mut self.tracks[index];
         let cached = self.recovered.entry(uri.to_owned()).or_default();
         if let Some(title) = title { cached.0 = Some(title.to_owned()); }
         if let Some(artist) = artist { cached.1 = Some(artist.to_owned()); }

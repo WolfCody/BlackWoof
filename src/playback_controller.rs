@@ -111,6 +111,7 @@ struct Core {
     folder: Option<String>,
     query: String,
     visible: Vec<LibraryRow>,
+    visible_dirty: bool,
     saved_settings: Settings,
     saved_last: Option<Last>,
     metadata_dirty_uri: Option<String>,
@@ -157,6 +158,7 @@ impl Controller {
                 folder: None,
                 query: String::new(),
                 visible: Vec::new(),
+                visible_dirty: false,
                 saved_settings: Settings::default(),
                 saved_last: None,
                 metadata_dirty_uri: None,
@@ -769,6 +771,7 @@ impl Controller {
     // Only explicit UI input or a completed library query builds this view. The playback
     // queue itself never changes when filtering, and the unfiltered list needs no index array.
     fn rebuild_visible(core: &mut Core) {
+        core.visible_dirty = false;
         core.visible = Vec::new();
         if !Self::filtered(core) || core.library_loading { return; }
         let query = core.query.to_lowercase();
@@ -802,10 +805,10 @@ impl Controller {
         self.platform.ui_changed();
     }
 
-    /// Read only, no disk access. Android requests this only while the player is visible.
+    /// Read only, no disk access. Used by the visible player and on demand to validate Sound actions.
     pub fn progress(&self) -> String {
         let core = self.core();
-        if core.screen != Screen::Player { return String::new(); }
+        if !matches!(core.screen, Screen::Player | Screen::Sound) { return String::new(); }
         let Some(track) = &core.current else { return String::new(); };
         let duration = track.duration_ms;
         let state = self.engine.state().0;
@@ -923,7 +926,11 @@ impl Controller {
             core.library_loaded = false;
             return EFFECT_REQUEST_PERMISSION;
         }
-        if refresh || !core.library_loaded { self.load_library(core); }
+        if refresh || !core.library_loaded {
+            self.load_library(core);
+        } else if core.visible_dirty {
+            Self::rebuild_visible(core);
+        }
         0
     }
 
@@ -1037,7 +1044,15 @@ impl Controller {
         // The old worker may finish parsing after Next has selected another track.
         // Keep its tags in its own queue row, never on the new current track.
         let row_changed = core.playlist.update_tags(uri, tags.title.as_deref(), tags.artist.as_deref());
-        if row_changed && Self::filtered(core) { Self::rebuild_visible(core); }
+        // Tags cannot change folder membership. Coalesce hidden search updates until
+        // the library is opened, avoiding a full scan on each background track change.
+        if row_changed && !core.query.is_empty() {
+            if core.screen == Screen::Library {
+                Self::rebuild_visible(core);
+            } else {
+                core.visible_dirty = true;
+            }
+        }
         changed || row_changed
     }
 
@@ -1257,6 +1272,50 @@ mod tests {
             assert!(Instant::now() < deadline, "library did not load");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn hidden_search_is_refreshed_once_on_return_and_visible_search_is_live() {
+        let (c, platform) = controller(1000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        c.search("renamed");
+        c.click(ID_BACK);
+        let uri = "content://media/external/audio/media/1";
+        let tags = TrackTags { title: Some("Renamed".into()), artist: None };
+        {
+            let mut core = c.core();
+            assert!(Controller::apply_tags(&mut core, uri, &tags));
+            assert!(core.visible_dirty);
+            assert!(core.visible.is_empty());
+        }
+        c.click(ID_MUSIC);
+        assert!(!c.core().visible_dirty);
+        assert_eq!(c.item_count(), 1);
+        assert_eq!(c.item(0), "Renamed — A");
+        let tags = TrackTags { title: Some("Original".into()), artist: None };
+        assert!(Controller::apply_tags(&mut c.core(), uri, &tags));
+        assert_eq!(c.item_count(), 0);
+        assert_eq!(platform.queries.load(Ordering::SeqCst), 1);
+        c.shutdown();
+    }
+
+    #[test]
+    fn sound_validates_current_uri_but_does_not_allow_seek() {
+        let (c, _) = controller(1000);
+        let uri = "content://media/external/audio/media/1";
+        c.core().current = Some(Track { uri: uri.into(), duration_ms: 60_000, ..Track::default() });
+        assert!(!c.screen().contains("\nX|"));
+        c.click(ID_SOUND);
+        assert!(c.screen().contains("\nX|"));
+        assert!(c.progress().ends_with(uri));
+        assert_eq!(c.seek(uri, 500), 0);
+        c.core().current.as_mut().unwrap().uri = "content://different".into();
+        assert!(!c.progress().ends_with(uri));
+        c.click(ID_EQ);
+        assert!(c.progress().is_empty());
+        assert!(!c.screen().contains("\nX|"));
+        c.shutdown();
     }
 
     #[test]
@@ -1493,13 +1552,16 @@ mod tests {
         wait_for(&c, State::Playing);
         let uri = c.core().current.as_ref().unwrap().uri.clone();
         assert!(storage::load(&dir).is_some());
+        c.click(ID_SOUND);
+        assert!(c.screen().contains(&uri));
         c.track_deleted(&uri, "");
         assert_eq!(c.engine.state().0, State::Idle);
         assert!(c.core().current.is_none());
         assert_eq!(c.core().playlist.len(), 1);
         assert!(storage::load(&dir).is_none());
         assert_eq!(c.command(CMD_TILE_STATE), TILE_NO_TRACK);
-        assert!(!c.screen().contains("X|"));
+        assert!(!c.screen().contains(&uri));
+        assert!(c.progress().is_empty());
         c.shutdown();
         std::fs::remove_dir_all(&dir).unwrap();
     }
