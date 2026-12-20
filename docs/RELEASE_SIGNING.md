@@ -1,6 +1,6 @@
 # Release signing — BLACK WOOF
 
-RC3 candidate version: 1.0.0-rc3, versionCode 7. Ordinary CI builds remain disposable test builds. Do not publish them as Stable. Use a permanent key for the first public release and all upgrades. No key is generated or stored in this repository.
+Release 1.0.1, versionCode 8. Ordinary CI builds remain disposable test builds. Do not publish them as Stable. Use a permanent key for the first public release and all upgrades. No key is generated or stored in this repository.
 
 ## Owner setup (on a trusted local computer)
 
@@ -26,4 +26,4 @@ Canonical pin: `android/release-cert.sha256`. The release signer refuses a misma
 
 After merging and successful full CI on main, configure Settings → Environments → release: allow only main and, if available, require owner approval. Prefer environment secrets over repository-wide secrets; never expose them to untrusted workflows. Run Actions → official-apk → Run workflow → main. Only the signing step receives secrets; the build step has none. The job uploads the signed APK and a separate file SHA-256, not a GitHub Release. Missing secrets or wrong signer fail the job. Verify the artifact on Android before publication. The private key is not accessible to this assistant, and its presence in secrets is not inferred from the fingerprint. Existing test installations signed by other certificates may require uninstalling (losing local settings) once. Do not publish an RC as Stable.
 
-RC3 only: a successful push CI on the exact main commit triggers official-apk (versionCode 7 / 1.0.0-rc3, release absent). The gate has no signing secrets; only the existing release-environment signing step receives them. The publisher runs only after the official job and main CI succeed, verifies the exact APK hash, pinned certificate, package and version, and publishes a prerelease without overwriting existing releases. The normal manual workflow remains available. Physical-device acceptance is pending; RC3 is not Stable.
+For versionCode 8 / 1.0.1 a successful push CI on the exact main commit triggers official-apk if the release is absent. Only the existing release-environment signing step receives signing secrets. The publisher verifies the exact APK hash, pinned certificate, package and version after the official job and main CI succeed, and publishes “фикс финал” without overwriting existing releases. Manual signing remains available. Physical-device acceptance is pending.

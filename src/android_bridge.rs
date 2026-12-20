@@ -29,7 +29,7 @@ use crate::guard::silence_panics;
 use crate::playback_controller::{Controller, Followup, Platform};
 
 /// Increase when the Java <-> native contract changes.
-const API_VERSION: i32 = 10;
+const API_VERSION: i32 = 11;
 
 type JniEnv = *mut c_void;
 type JniClass = *mut c_void;

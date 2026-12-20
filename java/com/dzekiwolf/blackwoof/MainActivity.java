@@ -308,9 +308,11 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isCurrentTrack(String expected) {
+        if (current != this || !"sound".equals(screenKey) || expected.isEmpty()
+                || !expected.equals(actionUri)) return false;
         String raw = Native.LOADED ? Native.nativeProgress() : null;
         String[] parts = raw == null ? new String[0] : raw.split("\\|", 6);
-        return current == this && parts.length == 6 && expected.equals(parts[5]);
+        return parts.length == 6 && expected.equals(parts[5]);
     }
 
     private void resetDeleteTaps() {
@@ -431,30 +433,48 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void addTrackActions(String uri, boolean english, int color) {
+    private void addSoundHeader(String uri, String title, boolean english, int color) {
         actionEnglish = english;
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView heading = label(words(english, "ЗВУК", "SOUND"), color);
+        row.addView(heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView share = label(words(english, "[ ПОДЕЛИТЬСЯ ]", "[ SHARE ]"), color);
         deleteButton = label("", color);
         updateDeleteLabel();
+        // Reserve the widest counter up front, keeping both touch targets stationary.
+        int available = dp(getResources().getConfiguration().screenWidthDp)
+                - host.getPaddingLeft() - host.getPaddingRight();
+        int headingWidth = (int) Math.ceil(heading.getPaint().measureText(heading.getText().toString()));
+        int limit = Math.max(dp(48), (available - headingWidth - dp(8)) / 2);
         for (TextView button : new TextView[] { share, deleteButton }) {
+            String widest = button == share ? share.getText().toString()
+                    : words(english, "[ УДАЛИТЬ 2/3 ]", "[ DELETE 2/3 ]");
+            int width = (int) Math.ceil(button.getPaint().measureText(widest)) + dp(8);
             button.setMinHeight(dp(48));
+            button.setPaddingRelative(dp(6), 0, 0, 0);
             button.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-            button.setSingleLine(true);
-            button.setAutoSizeTextTypeUniformWithConfiguration(11, 16, 1, TypedValue.COMPLEX_UNIT_SP);
-            button.setClickable(true);
-            row.addView(button, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            button.setMaxLines(1);
+            button.setAutoSizeTextTypeUniformWithConfiguration(dp(9), Math.max(dp(10), (int) button.getTextSize()),
+                    1, TypedValue.COMPLEX_UNIT_PX);
+            button.setEnabled(!uri.isEmpty());
+            if (uri.isEmpty()) button.setAlpha(0.5f);
+            row.addView(button, new LinearLayout.LayoutParams(Math.min(width, limit),
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
         }
-        share.setOnClickListener(v -> shareTrack(uri, english));
-        deleteButton.setOnClickListener(v -> tapDelete(uri, english));
+        if (!uri.isEmpty()) {
+            share.setOnClickListener(v -> shareTrack(uri, english));
+            deleteButton.setOnClickListener(v -> tapDelete(uri, english));
+        }
         host.addView(row);
-        TextView help = label(words(english, "Поделиться файлом • Удалить с устройства: 3 нажатия подряд",
-                "Share file • Delete from device: tap 3 times"), color);
-        help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        help.setGravity(Gravity.END);
-        host.addView(help);
+        if (!title.isEmpty() && getResources().getConfiguration().screenHeightDp >= 420) {
+            TextView track = label(title, color);
+            track.setSingleLine(true);
+            track.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            track.setGravity(Gravity.END);
+            host.addView(track);
+        }
     }
 
     /** Extra controls must not push the player off small screens or large font settings. */
@@ -479,6 +499,7 @@ public final class MainActivity extends Activity {
     }
 
     private void click(int id) {
+        if (deleteTaps != 0) resetDeleteTaps();
         dispatch(() -> Native.nativeClick(id));
     }
 
@@ -577,8 +598,8 @@ public final class MainActivity extends Activity {
             } else if (line.startsWith("V|")) {
                 nextKey = line.substring(2);
             } else if (line.startsWith("X|")) {
-                String[] parts = line.split("\\|", 3);
-                if (parts.length == 3) nextActionUri = parts[2];
+                String[] parts = line.split("\\|", 4);
+                if (parts.length == 4) nextActionUri = parts[3];
             }
         }
         int first = 0;
@@ -653,8 +674,8 @@ public final class MainActivity extends Activity {
                             keepDraft && searchFocused, cursor);
                 }
             } else if (line.startsWith("X|")) {
-                String[] parts = line.split("\\|", 3);
-                if (parts.length == 3) addTrackActions(parts[2], "en".equals(parts[1]), color);
+                String[] parts = line.split("\\|", 4);
+                if (parts.length == 4) addSoundHeader(parts[3], parts[2], "en".equals(parts[1]), color);
             } else if (line.startsWith("P|")) {
                 addProgress(color);
             } else if (line.startsWith("LIST|")) {

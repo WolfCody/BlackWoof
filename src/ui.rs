@@ -9,7 +9,7 @@
 //!   `T|text`                   plain text
 //!   `B|id|text`                one pressable text
 //!   `H|id|text|id|text|...`    pressable texts side by side
-//!   `X|lang|uri`              track actions, bound to the exact displayed content URI
+//!   `X|lang|title|uri`              track actions, bound to the exact displayed content URI
 //!   `LIST|n`                   a list of n rows; row i is asked with the item call
 
 use crate::audio_engine::SoundMode;
@@ -298,9 +298,6 @@ pub fn render(v: &View) -> String {
 
     match v.screen {
         Screen::Player => {
-            if let Some(uri) = v.track_uri.filter(|u| u.starts_with("content://") && !u.contains(['\n', '\r'])) {
-                line(format!("X|{}|{}", pick(lang, "ru", "en"), uri));
-            }
             let dash = "—";
             let title = if v.title.is_empty() { dash } else { v.title };
             let artist = if v.artist.is_empty() { dash } else { v.artist };
@@ -403,7 +400,10 @@ pub fn render(v: &View) -> String {
             ));
         }
         Screen::Sound => {
-            line(format!("T|{}", pick(lang, "ЗВУК", "SOUND")));
+            let uri = v.track_uri.filter(|u| u.starts_with("content://") && !u.contains(['\n', '\r']))
+                .unwrap_or("");
+            let title = if uri.is_empty() { String::new() } else { clean(v.title).replace('|', " ") };
+            line(format!("X|{}|{}|{}", pick(lang, "ru", "en"), title, uri));
             line(format!("T|{}", RULE));
             line(format!("LIST|{}", MODES));
             line(format!("T|{}", RULE));
@@ -524,8 +524,8 @@ mod tests {
                             });
                         }
                         "X" => {
-                            assert_eq!(screen == Screen::Player, true);
-                            assert!(parts[2].starts_with("content://"));
+                            assert!(screen == Screen::Sound);
+                            assert!(parts[3].starts_with("content://"));
                         }
                         "T" | "P" | "Q" => assert!(parts.len() >= 2, "{line}"),
                         "B" => {
@@ -559,17 +559,23 @@ mod tests {
     }
 
     #[test]
-    fn track_actions_are_bound_to_the_rendered_uri_and_only_on_player() {
-        let mut v = view(Screen::Player, Lang::Ru);
-        assert!(render(&v).contains("X|ru|content://media/external/audio/media/1\n"));
+    fn track_actions_only_in_sound_header_and_bound_to_the_rendered_uri() {
+        for screen in [Screen::Player, Screen::Library, Screen::Equalizer, Screen::EqPresets] {
+            assert!(!render(&view(screen, Lang::Ru)).contains("\nX|"));
+        }
+        let mut v = view(Screen::Sound, Lang::Ru);
+        let sound = render(&v);
+        assert!(sound.contains("\nX|ru|Song|content://media/external/audio/media/1\n"));
+        assert!(sound.find("\nX|").unwrap() < sound.find("\nLIST|").unwrap());
+        assert!(sound.contains(&format!("H|{}|[ ЭКВАЛАЙЗЕР ]|{}|[ НАЗАД ]", ID_EQ, ID_BACK)));
         v.lang = Lang::En;
+        v.title = "A|B\nC";
         v.track_uri = Some("content://provider/document/a%7Cb");
-        assert!(render(&v).contains("X|en|content://provider/document/a%7Cb\n"));
-        v.track_uri = None;
-        assert!(!render(&v).contains("X|"));
-        v.track_uri = Some("content://provider/document/a");
-        v.screen = Screen::Sound;
-        assert!(!render(&v).contains("X|"));
+        assert!(render(&v).contains("\nX|en|A B C|content://provider/document/a%7Cb\n"));
+        for uri in [None, Some("file:///a"), Some("content://bad\nB|1")] {
+            v.track_uri = uri;
+            assert!(render(&v).contains("\nX|en||\n"));
+        }
     }
 
     #[test]
