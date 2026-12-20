@@ -9,6 +9,7 @@
 //!   `T|text`                   plain text
 //!   `B|id|text`                one pressable text
 //!   `H|id|text|id|text|...`    pressable texts side by side
+//!   `X|lang|uri`              track actions, bound to the exact displayed content URI
 //!   `LIST|n`                   a list of n rows; row i is asked with the item call
 
 use crate::audio_engine::SoundMode;
@@ -66,6 +67,7 @@ pub enum Note {
     Empty,
     Denied,
     Unavailable,
+    Deleted,
     CaptureUnavailable,
     Error(ErrorKind),
 }
@@ -76,6 +78,7 @@ pub struct View<'a> {
     pub red: bool,
     pub title: &'a str,
     pub artist: &'a str,
+    pub track_uri: Option<&'a str>,
     pub playing: bool,
     pub shuffle: bool,
     pub repeat: Repeat,
@@ -115,6 +118,7 @@ pub fn note_text(note: Note, lang: Lang) -> String {
             "Нет доступа к музыке. Нажмите ОБНОВИТЬ, чтобы повторить.",
             "No access to music. Press REFRESH to try again.",
         ),
+        Note::Deleted => pick(lang, "Трек удалён с устройства", "Track deleted from device"),
         Note::Unavailable => pick(lang, "Файл недоступен", "File is not available"),
         Note::CaptureUnavailable => pick(lang, "Режим стримера недоступен (Android 10+)", "Streamer mode unavailable (Android 10+)"),
         Note::Error(kind) => match kind {
@@ -294,6 +298,9 @@ pub fn render(v: &View) -> String {
 
     match v.screen {
         Screen::Player => {
+            if let Some(uri) = v.track_uri.filter(|u| u.starts_with("content://") && !u.contains(['\n', '\r'])) {
+                line(format!("X|{}|{}", pick(lang, "ru", "en"), uri));
+            }
             let dash = "—";
             let title = if v.title.is_empty() { dash } else { v.title };
             let artist = if v.artist.is_empty() { dash } else { v.artist };
@@ -475,6 +482,7 @@ mod tests {
             red: false,
             title: "Song",
             artist: "Artist",
+            track_uri: Some("content://media/external/audio/media/1"),
             playing: false,
             shuffle: false,
             repeat: Repeat::Off,
@@ -515,6 +523,10 @@ mod tests {
                                 Screen::EqPresets => "presets",
                             });
                         }
+                        "X" => {
+                            assert_eq!(screen == Screen::Player, true);
+                            assert!(parts[2].starts_with("content://"));
+                        }
                         "T" | "P" | "Q" => assert!(parts.len() >= 2, "{line}"),
                         "B" => {
                             assert!(parts.len() >= 3, "{line}");
@@ -544,6 +556,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn track_actions_are_bound_to_the_rendered_uri_and_only_on_player() {
+        let mut v = view(Screen::Player, Lang::Ru);
+        assert!(render(&v).contains("X|ru|content://media/external/audio/media/1\n"));
+        v.lang = Lang::En;
+        v.track_uri = Some("content://provider/document/a%7Cb");
+        assert!(render(&v).contains("X|en|content://provider/document/a%7Cb\n"));
+        v.track_uri = None;
+        assert!(!render(&v).contains("X|"));
+        v.track_uri = Some("content://provider/document/a");
+        v.screen = Screen::Sound;
+        assert!(!render(&v).contains("X|"));
     }
 
     #[test]

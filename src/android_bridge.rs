@@ -29,7 +29,7 @@ use crate::guard::silence_panics;
 use crate::playback_controller::{Controller, Followup, Platform};
 
 /// Increase when the Java <-> native contract changes.
-const API_VERSION: i32 = 9;
+const API_VERSION: i32 = 10;
 
 type JniEnv = *mut c_void;
 type JniClass = *mut c_void;
@@ -445,4 +445,17 @@ pub extern "system" fn Java_com_dzekiwolf_blackwoof_Native_nativeSeek<'local>(
     mut env: JNIEnv<'local>, _class: JClass<'local>, uri: JString<'local>, fraction: i32,
 ) -> i32 {
     int_call(|| read_string(&mut env, &uri).map_or(0, |uri| controller().seek(&uri, fraction)))
+}
+
+/// Only called after a provider or system delete request has succeeded.
+#[no_mangle]
+pub extern "system" fn Java_com_dzekiwolf_blackwoof_Native_nativeTrackDeleted<'local>(
+    mut env: JNIEnv<'local>, _class: JClass<'local>, uri: JString<'local>, alias: JString<'local>,
+) -> i32 {
+    int_call(|| {
+        if let (Some(uri), Some(alias)) = (read_string(&mut env, &uri), read_string(&mut env, &alias)) {
+            controller().track_deleted(&uri, &alias);
+        }
+        0
+    })
 }

@@ -89,6 +89,7 @@ extern "C" {
     fn AAudioStreamBuilder_setSharingMode(builder: *mut AAudioStreamBuilder, mode: i32);
     fn AAudioStreamBuilder_setSampleRate(builder: *mut AAudioStreamBuilder, rate: i32);
     fn AAudioStreamBuilder_setChannelCount(builder: *mut AAudioStreamBuilder, count: i32);
+    fn AAudioStreamBuilder_setBufferCapacityInFrames(builder: *mut AAudioStreamBuilder, frames: i32);
     fn AAudioStreamBuilder_setFormat(builder: *mut AAudioStreamBuilder, format: i32);
     fn AAudioStreamBuilder_setPerformanceMode(builder: *mut AAudioStreamBuilder, mode: i32);
     // API 28:
@@ -236,7 +237,7 @@ impl AAudioSink {
 /// # Safety
 /// Plain NDK calls. The builder is deleted before returning; a stream that does not match
 /// is closed here, so the only stream that leaves this function is one the caller owns.
-unsafe fn open_stream(info: StreamInfo, format: i32) -> *mut AAudioStream {
+unsafe fn open_stream(info: StreamInfo, format: i32, buffered: bool) -> *mut AAudioStream {
     let mut builder: *mut AAudioStreamBuilder = ptr::null_mut();
     if AAudio_createStreamBuilder(&mut builder) != OK || builder.is_null() {
         return ptr::null_mut();
@@ -245,6 +246,13 @@ unsafe fn open_stream(info: StreamInfo, format: i32) -> *mut AAudioStream {
     AAudioStreamBuilder_setSharingMode(builder, SHARING_SHARED);
     // Music, not games: battery over latency (the system picks the buffer sizes).
     AAudioStreamBuilder_setPerformanceMode(builder, PERFORMANCE_POWER_SAVING);
+    // A modest 150 ms capacity hint permits larger blocking writes and fewer
+    // wakeups when the shared route supports it. A rejected hint is retried with
+    // Android's default. Professional's separate builder is untouched.
+    if buffered {
+        let frames = (u64::from(info.sample_rate) * 150 / 1000).clamp(1024, 32_768);
+        AAudioStreamBuilder_setBufferCapacityInFrames(builder, frames as i32);
+    }
     AAudioStreamBuilder_setUsage(builder, USAGE_MEDIA);
     AAudioStreamBuilder_setContentType(builder, CONTENT_TYPE_MUSIC);
     AAudioStreamBuilder_setFormat(builder, format);
@@ -286,10 +294,11 @@ impl Sink for AAudioSink {
         // SAFETY: `open_stream` returns null or a live stream that this sink then owns. The
         // stream pointer is stored only after the format is known.
         let (stream, actual) = unsafe {
-            let mut stream = open_stream(info, FORMAT_PCM_FLOAT);
-            if stream.is_null() {
-                stream = open_stream(info, FORMAT_PCM_I16);
-            }
+            let mut stream = open_stream(info, FORMAT_PCM_FLOAT, true);
+            if stream.is_null() { stream = open_stream(info, FORMAT_PCM_FLOAT, false); }
+            if stream.is_null() { stream = open_stream(info, FORMAT_PCM_I16, true); }
+            if stream.is_null() { stream = open_stream(info, FORMAT_PCM_I16, false); }
+
             if stream.is_null() {
                 return Err(Error::new(ErrorKind::OutputOpen));
             }

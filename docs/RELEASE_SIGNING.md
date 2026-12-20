@@ -1,6 +1,6 @@
 # Release signing — BLACK WOOF
 
-RC2 candidate version: 1.0.0-rc2, versionCode 6. Ordinary CI builds remain disposable test builds. Do not publish them as Stable. Use a permanent key for the first public release and all upgrades. No key is generated or stored in this repository.
+RC3 candidate version: 1.0.0-rc3, versionCode 7. Ordinary CI builds remain disposable test builds. Do not publish them as Stable. Use a permanent key for the first public release and all upgrades. No key is generated or stored in this repository.
 
 ## Owner setup (on a trusted local computer)
 

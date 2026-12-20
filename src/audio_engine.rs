@@ -27,6 +27,15 @@ use crate::error::{Error, ErrorKind};
 /// Frames decoded and written per round. Larger means fewer wake-ups; to be tuned by
 /// measurement in Stage 7.
 pub const CHUNK_FRAMES: usize = 4096;
+
+/// Lite uses approximately 100 ms per decode batch, capped for high-rate sources.
+/// ULTRA keeps its existing 4096-frame processing cadence and output pipeline.
+fn chunk_frames(mode: SoundMode, rate: u32) -> usize {
+    match mode {
+        SoundMode::Gaming => ((rate as usize) / 10).clamp(1024, 16_384),
+        SoundMode::Professional => CHUNK_FRAMES,
+    }
+}
 /// Output re-opens allowed per track (device switch, disconnect).
 const MAX_REOPEN: u32 = 3;
 /// Consecutive zero-progress writes before the output is re-opened.
@@ -678,7 +687,8 @@ fn pump(
     // Allocate only the path actually used, retaining capacity across live changes.
     let mut wide = Vec::new();
     let mut float = Vec::new();
-    let capacity = (CHUNK_FRAMES + 2048) * info.channels as usize;
+    let frames = chunk_frames(shared.mode, info.sample_rate);
+    let capacity = (frames + 2048) * info.channels as usize;
     shared.set_state(State::Playing);
     loop {
         // Neither mode should decode or run DSP after a pause request.
@@ -689,12 +699,12 @@ fn pump(
         let (read, chunk) = if direct {
             float.clear();
             float.reserve(capacity);
-            let read = dec.read_f32(&mut float, CHUNK_FRAMES);
+            let read = dec.read_f32(&mut float, frames);
             (read, Chunk::Float(&float))
         } else {
             wide.clear();
             wide.reserve(capacity);
-            let read = dec.read(&mut wide, CHUNK_FRAMES);
+            let read = dec.read(&mut wide, frames);
             eq.process(&mut wide);
             volume.process(&mut wide, info.channels as usize, gain);
             (read, Chunk::Wide(&wide))
@@ -828,6 +838,15 @@ mod tests {
     use crate::testutil::{lock_fd, open_temp, wav_bytes};
     use std::os::fd::AsRawFd;
     use std::time::Instant;
+
+    #[test]
+    fn gaming_batch_scales_with_rate_without_changing_ultra() {
+        for (rate, want) in [(8_000, 1024), (44_100, 4410), (48_000, 4800),
+                            (96_000, 9600), (192_000, 16_384), (384_000, 16_384)] {
+            assert_eq!(chunk_frames(SoundMode::Gaming, rate), want);
+            assert_eq!(chunk_frames(SoundMode::Professional, rate), CHUNK_FRAMES);
+        }
+    }
 
     #[derive(Default)]
     struct Rec {

@@ -103,6 +103,7 @@ struct Core {
     /// The equalizer band the -3/-1/+1/+3 buttons act on.
     eq_sel: usize,
     library_loading: bool,
+    deleted_during_scan: Vec<String>,
     library_note: Note,
     library_loaded: bool,
     folders: bool,
@@ -148,6 +149,7 @@ impl Controller {
                 parked: false,
                 eq_sel: 0,
                 library_loading: false,
+                deleted_during_scan: Vec::new(),
                 library_note: Note::None,
                 library_loaded: false,
                 folders: false,
@@ -263,14 +265,16 @@ impl Controller {
                 i if i >= ID_ITEM_BASE => {
                     let row = (i - ID_ITEM_BASE) as usize;
                     match core.screen {
-                        Screen::Equalizer => core.eq_sel = row.min(BANDS - 1),
+                        Screen::Equalizer if row < BANDS => core.eq_sel = row,
+                        Screen::Equalizer => {},
                         Screen::EqPresets => {
                             if let Some(preset) = EqPreset::from_index(row) {
                                 self.engine.eq().apply_preset(preset);
                             }
                             core.screen = Screen::Equalizer;
                         }
-                        Screen::Sound => out = self.choose_mode(&mut core, row),
+                        Screen::Sound if row < MODES => out = self.choose_mode(&mut core, row),
+                        Screen::Sound => {},
                         Screen::Library if core.library_loading || core.library_note == Note::Denied => {},
                         Screen::Library => {
                             if Self::filtered(&core) {
@@ -343,6 +347,51 @@ impl Controller {
         let effects = self.start(track, 0);
         self.platform.ui_changed();
         effects
+    }
+
+    /// Android confirmed physical deletion, not merely permission to attempt it.
+    /// Serialize with Next/Previous and stop only if the deleted URI is still selected.
+    pub fn track_deleted(&self, uri: &str, alias: &str) {
+        if uri.is_empty() { return; }
+        let _command = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = |value: &str| value == uri || (!alias.is_empty() && value == alias);
+        let stop = {
+            let mut core = self.core();
+            if core.library_loading {
+                core.deleted_during_scan.push(uri.to_owned());
+                if !alias.is_empty() { core.deleted_during_scan.push(alias.to_owned()); }
+            }
+            core.playlist.remove_uris(uri, alias);
+            let stop = core.current.as_ref().is_some_and(|t| matches(&t.uri));
+            if stop {
+                core.current = None;
+                core.restore_ms = 0;
+                core.parked = false;
+                core.auto_paused = false;
+                core.focus_pending = false;
+                core.metadata_dirty_uri = None;
+                core.note = Note::Deleted;
+            }
+            if core.saved_last.as_ref().is_some_and(|last| matches(&last.uri)) {
+                if let Some(dir) = core.dir.as_deref() {
+                    let _ = storage::clear_last(dir);
+                }
+                core.saved_last = None;
+            }
+            if !core.library_loading && core.library_loaded {
+                core.library_note = if core.playlist.is_empty() { Note::Empty } else { Note::None };
+            }
+            Self::rebuild_visible(&mut core);
+            stop
+        };
+        if stop {
+            // Join outside the core lock. The decoder may still be holding an open FD
+            // to the unlinked file. EOF cannot restart it after current has been cleared.
+            self.engine.close_for_reconfigure();
+            self.platform.stop_service();
+            self.platform.abandon_focus();
+        }
+        self.platform.ui_changed();
     }
 
     /// A command from the notification, the lock screen or a headset button.
@@ -615,6 +664,7 @@ impl Controller {
             red: core.red,
             title,
             artist,
+            track_uri: core.current.as_ref().map(|t| t.uri.as_str()),
             playing: state == State::Playing,
             shuffle: core.playlist.shuffle(),
             repeat: core.playlist.repeat(),
@@ -726,7 +776,8 @@ impl Controller {
         for i in 0..core.playlist.len() {
             let Some(track) = core.playlist.track(i) else { continue };
             if !query.is_empty() && !track.title.to_lowercase().contains(&query)
-                && !track.artist.to_lowercase().contains(&query) { continue; }
+                && !track.artist.to_lowercase().contains(&query)
+                && !track.file_name.to_lowercase().contains(&query) { continue; }
             if core.folders {
                 if let Some(folder) = &core.folder {
                     if &track.folder != folder { continue; }
@@ -893,9 +944,11 @@ impl Controller {
             let permission = !matches!(&result, Ok(None)) || platform.has_audio_permission();
             let mut core = shared.lock().unwrap_or_else(|e| e.into_inner());
             core.library_loading = false;
+            let deleted = std::mem::take(&mut core.deleted_during_scan);
             if core.library_note == Note::Loading {
                 match result {
-                    Ok(Some(tracks)) => {
+                    Ok(Some(mut tracks)) => {
+                        tracks.retain(|t| !deleted.contains(&t.uri));
                         core.library_note = if tracks.is_empty() { Note::Empty } else { Note::None };
                         let current = core.current.as_ref().map(|t| t.uri.clone());
                         if let Some(track) = core.current.as_mut() {
@@ -1060,11 +1113,11 @@ impl Controller {
     }
 }
 
-/// `id<TAB>title<TAB>artist<TAB>folder<TAB>duration_ms` (older three-field rows accepted).
+/// `id<TAB>title<TAB>artist<TAB>folder<TAB>duration_ms<TAB>file_name` (older rows accepted).
 pub fn parse_tracks(text: &str) -> impl Iterator<Item = Track> + '_ {
     text.lines()
         .filter_map(|line| {
-            let mut fields = line.splitn(5, '\t');
+            let mut fields = line.splitn(6, '\t');
             let id = fields.next()?.trim();
             if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -1080,6 +1133,7 @@ pub fn parse_tracks(text: &str) -> impl Iterator<Item = Track> + '_ {
                 artist,
                 folder: fields.next().unwrap_or("").trim_end_matches('/').to_owned(),
                 duration_ms: fields.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+                file_name: fields.next().unwrap_or("").trim().to_owned(),
             })
         })
 }
@@ -1126,7 +1180,7 @@ mod tests {
             self.queries.fetch_add(1, Ordering::SeqCst);
             *self.query_thread.lock().unwrap() = Some(std::thread::current().id());
             let _gate = self.query_gate.lock().unwrap();
-            Some(parse_tracks("1\tOne\tA\tMusic/Rock/\t34000\n2\tTwo\tB\tMusic/Other/\t34000\n").collect())
+            Some(parse_tracks("1\tOne\tA\tMusic/Rock/\t34000\tWolf.FLAC\n2\tTwo\tB\tMusic/Other/\t34000\tSecond.mp3\n").collect())
         }
         fn has_audio_permission(&self) -> bool {
             true
@@ -1410,6 +1464,71 @@ mod tests {
         assert_eq!(batched.len(), 3);
         assert_eq!(batched[1].folder, "Music/Other");
         assert_eq!(batched[0].artist, "");
+    }
+
+    #[test]
+    fn flac_search_matches_original_filename_even_when_tags_differ() {
+        let (c, platform) = controller(1000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        c.search("flac");
+        assert_eq!(c.item_count(), 1);
+        assert_eq!(c.item(0), "One — A");
+        c.search("wolf.flac");
+        assert_eq!(c.item_count(), 1);
+        assert_eq!(platform.queries.load(Ordering::SeqCst), 1);
+        c.shutdown();
+    }
+
+    #[test]
+    fn deleting_current_track_closes_audio_and_clears_resume_state() {
+        let _g = lock_fd();
+        let (c, _) = controller(1_500_000);
+        let dir = std::env::temp_dir().join(format!("bw-delete-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        c.init(dir.to_str().unwrap());
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        c.click(ID_ITEM_BASE);
+        wait_for(&c, State::Playing);
+        let uri = c.core().current.as_ref().unwrap().uri.clone();
+        assert!(storage::load(&dir).is_some());
+        c.track_deleted(&uri, "");
+        assert_eq!(c.engine.state().0, State::Idle);
+        assert!(c.core().current.is_none());
+        assert_eq!(c.core().playlist.len(), 1);
+        assert!(storage::load(&dir).is_none());
+        assert_eq!(c.command(CMD_TILE_STATE), TILE_NO_TRACK);
+        assert!(!c.screen().contains("X|"));
+        c.shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deletion_of_old_track_does_not_stop_new_track_and_filters_inflight_scan() {
+        let _g = lock_fd();
+        let (c, p) = controller(1_500_000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        c.click(ID_ITEM_BASE + 1);
+        wait_for(&c, State::Playing);
+        let current = c.core().current.as_ref().unwrap().uri.clone();
+        let old = "content://media/external/audio/media/1";
+        let gate = p.query_gate.lock().unwrap();
+        c.click(ID_MUSIC);
+        c.click(ID_REFRESH);
+        c.track_deleted("content://document/flac", old);
+        drop(gate);
+        let end = Instant::now() + Duration::from_secs(5);
+        while c.core().library_loading {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(c.item_count(), 1);
+        assert_eq!(c.item(0), "Two — B");
+        assert_eq!(c.core().current.as_ref().unwrap().uri, current);
+        assert_eq!(c.engine.state().0, State::Playing);
+        c.shutdown();
     }
 
     #[test]

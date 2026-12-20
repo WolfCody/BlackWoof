@@ -43,6 +43,18 @@ pub fn save(dir: &Path, last: &Last) -> std::io::Result<()> {
     fs::rename(&tmp, dir.join(FILE_NAME))
 }
 
+/// Forget a permanently deleted track, including an interrupted atomic write.
+pub fn clear_last(dir: &Path) -> std::io::Result<()> {
+    for name in [TMP_NAME, FILE_NAME] {
+        match fs::remove_file(dir.join(name)) {
+            Ok(()) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub fn load(dir: &Path) -> Option<Last> {
     let mut text = String::new();
     File::open(dir.join(FILE_NAME)).ok()?.take(LAST_MAX_BYTES + 1)
