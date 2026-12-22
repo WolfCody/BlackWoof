@@ -774,14 +774,23 @@ impl Controller {
         core.visible_dirty = false;
         core.visible = Vec::new();
         if !Self::filtered(core) || core.library_loading { return; }
-        let query = core.query.to_lowercase();
+        let key = search_key(&core.query);
+        let tokens: Vec<&str> = key.split_whitespace().collect();
         let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut haystack = String::new();
         for i in 0..core.playlist.len() {
             let Some(track) = core.playlist.track(i) else { continue };
-            if !query.is_empty() && !track.title.to_lowercase().contains(&query)
-                && !track.artist.to_lowercase().contains(&query)
-                && !track.file_name.to_lowercase().contains(&query) { continue; }
-            if core.folders {
+            if !tokens.is_empty() {
+                // Match all words across title, artist, filename and artist/folder path.
+                // Searching always shows actual tracks, never only their containing folders.
+                haystack.clear();
+                for field in [&track.title, &track.artist, &track.file_name, &track.folder] {
+                    append_search_key(&mut haystack, field);
+                    haystack.push(' ');
+                }
+                if !tokens.iter().all(|token| haystack.contains(token)) { continue; }
+            }
+            if core.folders && core.query.is_empty() {
                 if let Some(folder) = &core.folder {
                     if &track.folder != folder { continue; }
                 } else {
@@ -798,7 +807,9 @@ impl Controller {
         {
             let mut core = self.core();
             if core.screen != Screen::Library { return; }
-            core.query = query.trim().chars().take(256).collect();
+            let query: String = query.trim().chars().take(256).collect();
+            if core.query == query { return; }
+            core.query = query;
             core.folder = None;
             Self::rebuild_visible(&mut core);
         }
@@ -1137,20 +1148,42 @@ pub fn parse_tracks(text: &str) -> impl Iterator<Item = Track> + '_ {
             if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            let title = fields.next().unwrap_or("").trim().to_string();
+            let mut title = fields.next().unwrap_or("").trim().to_string();
             let mut artist = fields.next().unwrap_or("").trim().to_string();
-            if artist == "<unknown>" {
+            if artist.eq_ignore_ascii_case("<unknown>") {
                 artist.clear();
+            }
+            let folder = fields.next().unwrap_or("").trim_end_matches('/').to_owned();
+            let duration_ms = fields.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let file_name = fields.next().unwrap_or("").trim().to_owned();
+            if title.is_empty() || title.eq_ignore_ascii_case("<unknown>") {
+                title = strip_extension(&file_name);
             }
             Some(Track {
                 uri: format!("content://media/external/audio/media/{}", id),
                 title,
                 artist,
-                folder: fields.next().unwrap_or("").trim_end_matches('/').to_owned(),
-                duration_ms: fields.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                file_name: fields.next().unwrap_or("").trim().to_owned(),
+                folder, duration_ms, file_name,
             })
         })
+}
+
+/// One folded text key, built only during explicit searches or visible tag refreshes.
+fn append_search_key(out: &mut String, text: &str) {
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        match ch {
+            'ё' => out.push('е'),
+            '_' | '-' | '.' | '/' | '\\' | '—' | '–' | '(' | ')' | '[' | ']' | ',' | ':' | '|' => out.push(' '),
+            c if c.is_whitespace() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+}
+
+fn search_key(text: &str) -> String {
+    let mut key = String::with_capacity(text.len());
+    append_search_key(&mut key, text);
+    key
 }
 
 fn strip_extension(name: &str) -> String {
@@ -1195,7 +1228,7 @@ mod tests {
             self.queries.fetch_add(1, Ordering::SeqCst);
             *self.query_thread.lock().unwrap() = Some(std::thread::current().id());
             let _gate = self.query_gate.lock().unwrap();
-            Some(parse_tracks("1\tOne\tA\tMusic/Rock/\t34000\tWolf.FLAC\n2\tTwo\tB\tMusic/Other/\t34000\tSecond.mp3\n").collect())
+            Some(parse_tracks("1\tOne\tA\tMusic/Rock/\t34000\tWolf.FLAC\n2\tTwo\tB\tMusic/Other/\t34000\tSecond.M4A\n").collect())
         }
         fn has_audio_permission(&self) -> bool {
             true
@@ -1540,6 +1573,62 @@ mod tests {
     }
 
     #[test]
+    fn m4a_and_unicode_search_match_words_across_fields_and_folder() {
+        let (c, platform) = controller(1000);
+        c.click(ID_MUSIC);
+        wait_for_library(&c);
+        c.click(ID_FOLDERS);
+        c.search("second.m4a");
+        assert_eq!(c.item_count(), 1);
+        assert_eq!(c.item(0), "Two — B");
+        c.search("other m4a b");
+        assert_eq!(c.item_count(), 1);
+        c.search("m4a flac");
+        assert_eq!(c.item_count(), 0);
+        {
+            let mut core = c.core();
+            Controller::apply_tags(&mut core, "content://media/external/audio/media/2",
+                &TrackTags { title: Some("Тёмный волк".into()), artist: Some("Дзек".into()) });
+        }
+        c.search("ДЗЕК   темный-волк");
+        assert_eq!(c.item_count(), 1);
+        assert_eq!(c.item(0), "Тёмный волк — Дзек");
+        c.click(ID_CLEAR_SEARCH);
+        assert_eq!(c.item_count(), 2);
+        assert!(c.item(0).starts_with("[+]"));
+        assert_eq!(platform.queries.load(Ordering::SeqCst), 1);
+        c.shutdown();
+    }
+
+    #[test]
+    fn search_keeps_latest_query_during_an_in_flight_library_scan() {
+        let (c, p) = controller(1000);
+        let gate = p.query_gate.lock().unwrap();
+        c.click(ID_MUSIC);
+        c.search("FLAC");
+        c.search("M4A");
+        assert_eq!(c.item_count(), 0);
+        drop(gate);
+        let end = Instant::now() + Duration::from_secs(5);
+        while c.core().library_loading {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(c.item_count(), 1);
+        assert_eq!(c.item(0), "Two — B");
+        assert_eq!(p.queries.load(Ordering::SeqCst), 1);
+        c.shutdown();
+    }
+
+    #[test]
+    fn missing_title_keeps_real_filename_visible() {
+        let tracks: Vec<_> = parse_tracks("1\t<unknown>\t<UNKNOWN>\tMusic/Wolf/\t9000\tMy Song.M4A\n").collect();
+        assert_eq!(tracks[0].title, "My Song");
+        assert_eq!(tracks[0].artist, "");
+        assert_eq!(tracks[0].file_name, "My Song.M4A");
+    }
+
+    #[test]
     fn deleting_current_track_closes_audio_and_clears_resume_state() {
         let _g = lock_fd();
         let (c, _) = controller(1_500_000);
@@ -1615,12 +1704,11 @@ mod tests {
         assert!(c.item(0).contains("Music/Other"));
         c.click(ID_ITEM_BASE);
         assert_eq!(c.item(0), "Two — B");
-        c.search("b"); // artist B, not a title match
+        c.search("two b"); // title and artist, even in another folder
         assert_eq!(c.item_count(), 1);
-        assert!(c.item(0).contains("Music/Other"));
+        assert_eq!(c.item(0), "Two — B");
         c.search("ONE");
         assert_eq!(c.item_count(), 1);
-        c.click(ID_ITEM_BASE);
         assert_eq!(c.item(0), "One — A");
         c.click(ID_ITEM_BASE);
         assert_eq!(c.core().current.as_ref().unwrap().uri, "content://media/external/audio/media/1");

@@ -13,6 +13,9 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.text.TextUtils;
 import android.text.InputType;
+import android.text.Editable;
+import android.text.InputFilter;
+import android.text.TextWatcher;
 import android.view.KeyEvent;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -93,7 +96,13 @@ public final class MainActivity extends Activity {
     private final AtomicBoolean renderQueued = new AtomicBoolean();
     private SeekBar progressBar;
     private EditText searchField;
+    private LinearLayout searchRow;
+    private TextView searchSubmit;
     private String appliedQuery = "";
+    // One debounced task while typing; no polling or audio-library rescan.
+    private boolean searchBusy;
+    private long searchGeneration;
+    private final Runnable searchDelay = this::applySearch;
     private TextView progressTime;
     private String progressUri = "";
     private String dragUri = "";
@@ -186,6 +195,7 @@ public final class MainActivity extends Activity {
         current = this;
         PlayerService.visibilityChanged();
         render();
+        if (searchBusy && searchField != null) uiHandler.postDelayed(searchDelay, 220);
         maybeRequestStartupAudioPermission();
     }
 
@@ -196,6 +206,7 @@ public final class MainActivity extends Activity {
             PlayerService.visibilityChanged();
         }
         uiHandler.removeCallbacks(progressTick);
+        uiHandler.removeCallbacks(searchDelay);
         resetDeleteTaps();
         dragging = false;
         super.onPause();
@@ -266,7 +277,7 @@ public final class MainActivity extends Activity {
         picker.addCategory(Intent.CATEGORY_OPENABLE);
         picker.setType("*/*");
         picker.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
-                "audio/*", "application/ogg"
+                "audio/*", "application/ogg", "application/mp4"
         });
         picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
@@ -499,6 +510,15 @@ public final class MainActivity extends Activity {
     }
 
     private void click(int id) {
+        if (id == Native.ID_CLEAR_SEARCH && searchField != null) {
+            // Reset both the visible draft and the Rust filter. Invalidate any older query.
+            searchField.setText("");
+            uiHandler.removeCallbacks(searchDelay);
+            searchBusy = true;
+            searchGeneration++;
+            applySearch();
+            return;
+        }
         if (deleteTaps != 0) resetDeleteTaps();
         dispatch(() -> Native.nativeClick(id));
     }
@@ -581,6 +601,7 @@ public final class MainActivity extends Activity {
         if (screen.equals(lastScreen)) {
             if (list != null) {
                 ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
+                list.setEnabled(!searchBusy);
             }
             refreshProgress();
             return;
@@ -609,14 +630,9 @@ public final class MainActivity extends Activity {
             View row = list.getChildAt(0);
             top = row == null ? 0 : row.getTop();
         }
-        String draft = searchField == null ? null : searchField.getText().toString();
-        boolean searchFocused = searchField != null && searchField.hasFocus();
-        int cursor = searchField == null ? 0 : Math.max(0, searchField.getSelectionStart());
         String oldQuery = appliedQuery;
-        if (!"music".equals(nextKey) || !"music".equals(screenKey)) {
-            draft = null;
-            searchFocused = false;
-        }
+        boolean keepSearch = "music".equals(nextKey) && "music".equals(screenKey)
+                && searchRow != null && searchRow.getParent() == host;
         if (!nextActionUri.equals(actionUri)) resetDeleteTaps();
         actionUri = nextActionUri;
         deleteButton = null;
@@ -627,17 +643,31 @@ public final class MainActivity extends Activity {
         progressBar = null;
         progressTime = null;
         dragging = false;
-        host.removeAllViews();
-        host.requestFocus();
-        searchField = null;
+        // Keep the actual focused editor attached while results change. Rebuilding
+        // it for each response would dismiss the IME, move the cursor and lose drafts.
+        if (keepSearch) {
+            for (int i = host.getChildCount() - 1; i >= 0; i--) {
+                if (host.getChildAt(i) != searchRow) host.removeViewAt(i);
+            }
+        } else {
+            uiHandler.removeCallbacks(searchDelay);
+            searchGeneration++;
+            searchBusy = false;
+            host.removeAllViews();
+            host.requestFocus();
+            searchField = null;
+            searchRow = null;
+            searchSubmit = null;
+        }
         list = null;
+        int insertAt = 0;
         for (String line : lines) {
             if (line.startsWith("T|")) {
-                host.addView(label(line.substring(2), color));
+                host.addView(label(line.substring(2), color), insertAt++);
             } else if (line.startsWith("B|")) {
                 String[] parts = line.split("\\|", 3);
                 if (parts.length == 3) {
-                    host.addView(button(parts[2], id(parts[1]), color));
+                    host.addView(button(parts[2], id(parts[1]), color), insertAt++);
                 }
             } else if (line.startsWith("A|")) {
                 // A non-clickable heading and a single action at the right edge.
@@ -653,7 +683,7 @@ public final class MainActivity extends Activity {
                     action.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
                     row.addView(action, new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                    host.addView(row);
+                    host.addView(row, insertAt++);
                 }
             } else if (line.startsWith("H|")) {
                 String[] parts = line.split("\\|");
@@ -664,20 +694,34 @@ public final class MainActivity extends Activity {
                             new LinearLayout.LayoutParams(
                                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 }
-                host.addView(row);
+                host.addView(row, insertAt++);
             } else if (line.startsWith("Q|")) {
                 String[] parts = line.split("\\|", 3);
                 if (parts.length == 3) {
                     appliedQuery = parts[2];
-                    boolean keepDraft = draft != null && oldQuery.equals(appliedQuery);
-                    addSearch(parts[1], keepDraft ? draft : appliedQuery, color,
-                            keepDraft && searchFocused, cursor);
+                    if (!oldQuery.equals(appliedQuery)) {
+                        first = 0;
+                        top = 0;
+                    }
+                    if (keepSearch) {
+                        searchField.setHint(parts[1] + "...");
+                        searchField.setContentDescription(parts[1]);
+                        searchField.setTextColor(color);
+                        searchField.setHintTextColor(color);
+                        searchSubmit.setText("[ " + parts[1] + " ]");
+                        searchSubmit.setTextColor(color);
+                    } else {
+                        addSearch(parts[1], appliedQuery, color, insertAt);
+                    }
+                    insertAt++;
                 }
             } else if (line.startsWith("X|")) {
                 String[] parts = line.split("\\|", 4);
                 if (parts.length == 4) addSoundHeader(parts[3], parts[2], "en".equals(parts[1]), color);
+                insertAt = host.getChildCount();
             } else if (line.startsWith("P|")) {
                 addProgress(color);
+                insertAt = host.getChildCount();
             } else if (line.startsWith("LIST|")) {
                 list = new ListView(this);
                 list.setDivider(null);
@@ -686,10 +730,12 @@ public final class MainActivity extends Activity {
                 list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
                     @Override
                     public void onItemClick(AdapterView<?> parent, View view, int position, long rowId) {
-                        click(Native.ID_ITEM_BASE + position);
+                        // The previous result set must never select a row from a newer query.
+                        if (parent == list && !searchBusy) click(Native.ID_ITEM_BASE + position);
                     }
                 });
-                host.addView(list, new LinearLayout.LayoutParams(
+                list.setEnabled(!searchBusy);
+                host.addView(list, insertAt++, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
                 if (count > 0) {
                     list.setSelectionFromTop(Math.min(first, count - 1), top);
@@ -699,11 +745,12 @@ public final class MainActivity extends Activity {
         refreshProgress();
     }
 
-    private void addSearch(String caption, String text, int color, boolean restoreFocus, int cursor) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
+    private void addSearch(String caption, String text, int color, int insertAt) {
+        searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
         searchField = new EditText(this);
         searchField.setSingleLine(true);
+        searchField.setFilters(new InputFilter[] { new InputFilter.LengthFilter(256) });
         searchField.setInputType(InputType.TYPE_CLASS_TEXT);
         searchField.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         searchField.setTypeface(Typeface.MONOSPACE);
@@ -727,29 +774,52 @@ public final class MainActivity extends Activity {
                 return false;
             }
         });
-        row.addView(searchField, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView submit = label("[ " + caption + " ]", color);
-        submit.setMinHeight(dp(48));
-        submit.setGravity(Gravity.CENTER_VERTICAL);
-        submit.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View view) { submitSearch(); }
+        searchField.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                searchGeneration++;
+                searchBusy = true;
+                if (list != null) list.setEnabled(false);
+                uiHandler.removeCallbacks(searchDelay);
+                uiHandler.postDelayed(searchDelay, 220);
+            }
+            @Override public void afterTextChanged(Editable s) {}
         });
-        row.addView(submit);
-        host.addView(row);
-        if (restoreFocus) {
-            searchField.requestFocus();
-            searchField.setSelection(Math.min(cursor, searchField.length()));
-        }
+        searchRow.addView(searchField, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        searchSubmit = label("[ " + caption + " ]", color);
+        searchSubmit.setMinHeight(dp(48));
+        searchSubmit.setGravity(Gravity.CENTER_VERTICAL);
+        searchSubmit.setOnClickListener(view -> submitSearch());
+        searchRow.addView(searchSubmit);
+        host.addView(searchRow, insertAt);
+    }
+
+    private void applySearch() {
+        uiHandler.removeCallbacks(searchDelay);
+        if (searchField == null || current != this || !Native.LOADED) return;
+        final String text = searchField.getText().toString();
+        final long generation = ++searchGeneration;
+        searchBusy = true;
+        if (list != null) list.setEnabled(false);
+        Native.control(() -> {
+            Native.nativeSearch(text);
+            uiHandler.post(() -> {
+                // Older query responses may still render their counts, but must never
+                // overwrite a newer draft or unlock stale list rows.
+                if (current != this || generation != searchGeneration || searchField == null) return;
+                searchBusy = false;
+                render();
+            });
+        });
     }
 
     private void submitSearch() {
         if (searchField == null || !Native.LOADED) return;
-        String text = searchField.getText().toString();
         InputMethodManager keyboard = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         if (keyboard != null) keyboard.hideSoftInputFromWindow(searchField.getWindowToken(), 0);
         searchField.clearFocus();
         host.requestFocus();
-        Native.control(() -> Native.nativeSearch(text));
+        applySearch();
     }
 
     /** Draw only the monospaced character line, but retain Android SeekBar's touch,
