@@ -152,6 +152,13 @@ jobs:
           for f in "$ref"/*.flac; do ff -i "$f" -f s32le "${f%.flac}.s32le"; done
           ls -l "$ref"
 
+      - name: MediaStore audio format and Android VIEW regression
+        run: |
+          work="$(mktemp -d)"
+          javac -d "$work" java/com/dzekiwolf/blackwoof/MediaFormats.java scripts/tests/MediaFormatsProbe.java
+          java -cp "$work" com.dzekiwolf.blackwoof.MediaFormatsProbe > "$work/selection.txt"
+          python3 scripts/tests/check_media_formats.py "$work/selection.txt"
+
       - name: Host tests (x86_64, with real MP3/FLAC/OGG fixtures and bit-exact FLAC references)
         run: |
           BW_FIXTURES="$PWD/fixtures" BW_FLAC_REF="$RUNNER_TEMP/flac_ref" cargo test --lib ${LOCKED:?LOCKED is not set} 2>&1 | tee test-output.txt

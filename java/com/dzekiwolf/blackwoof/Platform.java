@@ -109,15 +109,10 @@ final class Platform {
                             Build.VERSION.SDK_INT >= 29 ? "relative_path" : "_data",
                             MediaStore.Audio.Media.DURATION,
                             MediaStore.Audio.Media.DISPLAY_NAME },
-                    // FLAC and other supported audio may not be classified as music by
-                    // OEM MediaStore scanners. Keep music plus recognized audio files.
-                    "(" + MediaStore.Audio.Media.IS_MUSIC + " != 0 OR "
-                            + MediaStore.Audio.Media.DISPLAY_NAME + " LIKE ? OR "
-                            + MediaStore.Audio.Media.DISPLAY_NAME + " LIKE ? OR "
-                            + MediaStore.Audio.Media.DISPLAY_NAME + " LIKE ? OR "
-                            + MediaStore.Audio.Media.DISPLAY_NAME + " LIKE ? OR "
-                            + MediaStore.Audio.Media.MIME_TYPE + " IN (?,?))",
-                    new String[] { "%.flac", "%.mp3", "%.wav", "%.ogg", "audio/flac", "audio/x-flac" },
+                    // Android/OEM scanners can assign IS_MUSIC=0 to valid AAC/ALAC
+                    // (M4A) and other audio. Match known containers as well as aliases.
+                    MediaFormats.librarySelection(),
+                    MediaFormats.libraryArgs(),
                     MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC");
         } catch (Exception e) {
             return null;

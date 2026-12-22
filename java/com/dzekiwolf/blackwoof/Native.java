@@ -47,6 +47,7 @@ final class Native {
 
     /** Button ids that Java itself must know (src/ui.rs); all others come from the screen text. */
     static final int ID_BACK = 10;
+    static final int ID_CLEAR_SEARCH = 21;
     static final int ID_ITEM_BASE = 1000;
 
     /** nativeFocus value for "the audio focus request was refused". */

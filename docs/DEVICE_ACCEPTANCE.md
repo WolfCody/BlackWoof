@@ -70,3 +70,8 @@ Follow-up final polish: a STOP during the EOF buffer drain must publish Stopped,
 
 - Repeat the RC3 file tests in Sound. Check RU/EN, both themes, narrow screens and large fonts. Only Sound has the two actions at top right, with no instructions. Verify disabled state without a track and stable button bounds through 1/3 and 2/3. Changing mode or sharing must reset the counter. Verify mode selection, EQ, Back and player controls.
 - Leave a filename or title search active, play a queue with corrected tags, then reopen Music. Confirm up-to-date results without a MediaStore rescan. Compare CPU time and battery against RC3 on the same playlist, screen off, in Lite. No measured savings claimed.
+
+### M4A library and live search
+- Refresh with AAC-LC and ALAC M4A files, including one with IS_MUSIC=0, uppercase extension, different tag/filename and one without a title. Check playback and seek; test explicit Open With from a file manager.
+- Search several words spanning title/artist/filename, folder path, Cyrillic case and ё/е. With Folders enabled, verify global track rows and reset back to the folder list.
+- Type rapidly while scanning, change the text before a prior search finishes, clear search and tap a result. Verify the IME/cursor remain intact, no stale row plays the wrong track, no extra scan, no background search after leaving the screen. HE-AAC remains unsupported.
