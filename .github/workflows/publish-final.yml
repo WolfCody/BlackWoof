@@ -1,4 +1,4 @@
-name: Publish verified 1.0.1
+name: Publish verified 1.0.2
 
 # Only the already verified, official main-branch build can publish this
 # specific release. No secrets or code from the triggering run are executed.
@@ -11,7 +11,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: blackwoof-publish-v1.0.1
+  group: blackwoof-publish-v1.0.2
   cancel-in-progress: false
 
 jobs:
@@ -32,7 +32,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
       RUN_ID: ${{ github.event.workflow_run.id }}
-      TAG: v1.0.1
+      TAG: v1.0.2
       CERT_SHA256: 62392dce02d26d08ebb797ca7c43b4b2ed20609d908527d80c19a31180f099bd
     steps:
       - name: Check a signed build actually ran
@@ -62,7 +62,7 @@ jobs:
           mapfile -t signers < <(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]+)$/\1/p' <<<"$report")
           test "${#signers[@]}" -eq 1
           test "${signers[0],,}" = "$CERT_SHA256"
-          "$bt/aapt2" dump badging BlackWoof-official.apk | grep -E "^package: name='com\.dzekiwolf\.blackwoof' versionCode='8' versionName='1\.0\.1'"
+          "$bt/aapt2" dump badging BlackWoof-official.apk | grep -E "^package: name='com\.dzekiwolf\.blackwoof' versionCode='9' versionName='1\.0\.2'"
       - name: Publish exact signed artifact as release
         if: steps.signed.outputs.proceed == 'true'
         shell: bash
@@ -73,15 +73,15 @@ jobs:
             exit 0
           fi
           cat > release-notes.md <<'NOTES'
-          BLACK WOOF 1.0.1 для Android
+          BLACK WOOF 1.0.2 — Фикс
 
-          - «Поделиться» и «Удалить» теперь справа вверху в разделе «Звук». На главном экране их больше нет. Подсказка убрана.
-          - Для удаления файла с устройства нажмите «Удалить» три раза подряд. Смена трека, другое действие или пауза дольше пяти секунд сбрасывают счётчик. Android может дополнительно запросить подтверждение.
-          - При обновлении тегов плеер откладывает пересчёт скрытых результатов поиска до открытия «Музыки». Сохранён поиск FLAC по исходному имени файла.
-          - Обработка звука ULTRA HD не менялась. Расход батареи на физическом устройстве пока не измерялся.
+          - Медиатека находит M4A и FLAC, в том числе файлы без системного признака «музыка».
+          - Поиск работает по исполнителю, названию, имени файла и пути, сразу при вводе. В режиме папок выводятся найденные треки.
+          - Поддержка открытия M4A/ALAC/AAC из файлового менеджера. Декодирование AAC-LC и ALAC проверено тестами; DRM и неподдерживаемые профили не обещаются.
+          - Звуковые режимы и обработка ULTRA HD не изменялись.
 
-          APK подписан официальным ключом. Для обновления с официальной RC3 удалять приложение не нужно.
+          APK подписан тем же официальным ключом, что и 1.0.1; удалять приложение перед обновлением не нужно. Работа на физическом устройстве пока не проверена.
           NOTES
           printf '\nSource: %s\nVerified signing run: https://github.com/%s/actions/runs/%s\n' "$SOURCE_SHA" "$GH_REPO" "$RUN_ID" >> release-notes.md
-          gh release create "$TAG" signed/BlackWoof-official.apk signed/BlackWoof-official.apk.sha256 --target "$SOURCE_SHA" --title "фикс финал" --notes-file release-notes.md --latest
+          gh release create "$TAG" signed/BlackWoof-official.apk signed/BlackWoof-official.apk.sha256 --target "$SOURCE_SHA" --title "Фикс" --notes-file release-notes.md --latest
           gh release view "$TAG" --json url,isPrerelease,assets
